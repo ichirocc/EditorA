@@ -8,6 +8,8 @@ pub mod cache_container;
 pub mod proto;
 pub mod sentencepiece;
 pub mod fasttext;
+pub mod sqlite;
+pub mod dictionary;
 
 #[cfg(feature = "jni")]
 pub mod jni_api;

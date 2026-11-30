@@ -12,6 +12,7 @@ use std::ffi::CStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::cache_container::CacheContainer;
+use crate::dictionary::DictionaryTranslator;
 use crate::fasttext::FastText;
 use crate::sentencepiece::SentencePieceProcessor;
 
@@ -374,6 +375,101 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
         if ptr != 0 {
             drop(unsafe { Box::from_raw(ptr as *mut FtHandle) });
         }
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DictionaryTranslator (static methods, global state like the C++ file)
+// ---------------------------------------------------------------------------
+
+fn dict_service() -> &'static DictionaryTranslator {
+    static S: std::sync::OnceLock<DictionaryTranslator> = std::sync::OnceLock::new();
+    S.get_or_init(DictionaryTranslator::new)
+}
+
+fn new_bytes_array(env: &mut JNIEnv, items: &[Vec<u8>]) -> Result<jobjectArray, String> {
+    let strings: Vec<String> = items.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    new_string_array(env, &strings)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_DictionaryTranslator_initializeServiceNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+) {
+    guard(&mut env, |env| {
+        let p = mutf8_to_string(&jstring_bytes(env, &db_path)?);
+        dict_service().initialize_service(&p);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_DictionaryTranslator_loadDictionaryNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    lang: JString,
+) {
+    guard(&mut env, |env| {
+        let l = mutf8_to_string(&jstring_bytes(env, &lang)?);
+        dict_service().load_dictionary(&l);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_DictionaryTranslator_unloadDictionaryNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    lang: JString,
+) {
+    guard(&mut env, |env| {
+        let l = mutf8_to_string(&jstring_bytes(env, &lang)?);
+        dict_service().unload_dictionary(&l);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_DictionaryTranslator_translateWordNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+    src_lang: JString,
+    trg_lang: JString,
+) -> jobjectArray {
+    guard(&mut env, |env| {
+        let w = jstring_bytes(env, &word)?;
+        let s = mutf8_to_string(&jstring_bytes(env, &src_lang)?);
+        let t = mutf8_to_string(&jstring_bytes(env, &trg_lang)?);
+        let out = dict_service().translate_word(&w, &s, &t)?;
+        new_bytes_array(env, &out)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_DictionaryTranslator_containsWordNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+    lang: JString,
+) -> jboolean {
+    guard(&mut env, |env| {
+        let w = jstring_bytes(env, &word)?;
+        let l = mutf8_to_string(&jstring_bytes(env, &lang)?);
+        Ok(dict_service().contains_word(&w, &l)? as jboolean)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_DictionaryTranslator_cleanupNative(
+    mut env: JNIEnv,
+    _class: JClass,
+) {
+    guard(&mut env, |_| {
+        dict_service().cleanup();
         Ok(())
     })
 }
