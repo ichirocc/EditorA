@@ -236,6 +236,7 @@ pub struct Model {
     output_bias: Option<Vec<f32>>,
     ffn_relu: bool,
     pub skip_cost: bool,
+    positions: std::sync::Mutex<Vec<std::sync::Arc<Vec<f32>>>>,
 }
 
 struct Loader {
@@ -412,7 +413,7 @@ impl Model {
         if dim == 0 || heads == 0 || dim % heads != 0 {
             return err("invalid model dimensions");
         }
-        Ok(Model { dim, heads, src_emb, trg_emb, vocab_trg, encoder, decoder, output, output_alpha, output_bias, ffn_relu, skip_cost })
+        Ok(Model { dim, heads, src_emb, trg_emb, vocab_trg, encoder, decoder, output, output_alpha, output_bias, ffn_relu, skip_cost, positions: std::sync::Mutex::new(Vec::new()) })
     }
 
     pub fn vocab_trg(&self) -> usize {
@@ -420,7 +421,16 @@ impl Model {
     }
 
     /// `inits::sinusoidalPositionEmbeddings` for one position.
-    fn position(&self, p: usize) -> Vec<f32> {
+    fn position(&self, p: usize) -> std::sync::Arc<Vec<f32>> {
+        let mut cache = self.positions.lock().unwrap_or_else(|e| e.into_inner());
+        while cache.len() <= p {
+            let next = cache.len();
+            cache.push(std::sync::Arc::new(self.compute_position(next)));
+        }
+        cache[p].clone()
+    }
+
+    fn compute_position(&self, p: usize) -> Vec<f32> {
         let dim = self.dim;
         let num_timescales = dim as f32 / 2.0;
         // std::log(10000.f) is folded at compile time to the correctly

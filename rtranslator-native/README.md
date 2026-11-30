@@ -96,6 +96,9 @@ cd RTranslator && git apply /path/to/rtranslator-use-rust-native.patch
   dot-product extension (detected at run time) and a NEON
   `SMULL`/`SADALP` kernel otherwise; outputs are identical on both paths
   (300/300 sentences, checked under qemu as Cortex-A53 and as a dotprod
-  CPU). Real-device timing is still to be measured.
+  CPU). int8 GEMMs are additionally split across up to 4 threads
+  (`RTRANSLATOR_THREADS` overrides; each output is an independent exact
+  integer, so results do not change): 1.9x faster on a 4-core x86 host.
+  Real-device timing is still to be measured.
 * Bergamot options RTranslator does not use are rejected explicitly:
   beam size > 1, float32 (non-intgemm) models, HTML mode, quality scores.

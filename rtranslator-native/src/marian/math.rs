@@ -310,20 +310,69 @@ mod dot_tests {
 /// values (ruy column-major RHS), dequantized as in `Multiply8Rui`.
 pub fn gemm_i8(a: &[i8], m: usize, k: usize, b: &[i8], n: usize, unquant: f32, bias: Option<&[f32]>) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
-    for i in 0..m {
-        let ar = &a[i * k..(i + 1) * k];
-        let orow = &mut out[i * n..(i + 1) * n];
-        for j in 0..n {
-            let acc = dot_i8(ar, &b[j * k..(j + 1) * k]);
-            // vmulq_f32(vcvtq_f32_s32(acc), multiplier) [+ vaddq_f32 bias]
-            let v = acc as f32 * unquant;
-            orow[j] = match bias {
-                Some(bs) => v + bs[j],
-                None => v,
-            };
+    // Each output is an independent exact integer dot product, so splitting
+    // the columns across threads cannot change any result.
+    let threads = gemm_threads().min(n / 64).max(1);
+    if threads <= 1 || m * n * k < 1 << 20 {
+        gemm_i8_cols(a, m, k, b, 0, n, n, unquant, bias, &mut out);
+        return out;
+    }
+    let chunk = n.div_ceil(threads);
+    let parts: Vec<Vec<f32>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let (j0, j1) = (t * chunk, ((t + 1) * chunk).min(n));
+                sc.spawn(move || {
+                    let mut part = vec![0.0f32; m * (j1 - j0)];
+                    gemm_i8_cols(a, m, k, b, j0, j1, j1 - j0, unquant, bias, &mut part);
+                    part
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (t, part) in parts.iter().enumerate() {
+        let (j0, j1) = (t * chunk, ((t + 1) * chunk).min(n));
+        let w = j1 - j0;
+        for i in 0..m {
+            out[i * n + j0..i * n + j1].copy_from_slice(&part[i * w..(i + 1) * w]);
         }
     }
     out
+}
+
+/// Number of worker threads for int8 GEMM (RTRANSLATOR_THREADS overrides).
+pub fn gemm_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("RTRANSLATOR_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4))
+            .max(1)
+    })
+}
+
+/// Columns `j0..j1` of the product into `out` (row stride `ostride`, column
+/// offset `j0` removed), with cache tiling over B rows.
+#[allow(clippy::too_many_arguments)]
+fn gemm_i8_cols(a: &[i8], m: usize, k: usize, b: &[i8], j0: usize, j1: usize, ostride: usize, unquant: f32, bias: Option<&[f32]>, out: &mut [f32]) {
+    let tile = (32 * 1024 / k.max(1)).clamp(8, 256);
+    for jb in (j0..j1).step_by(tile) {
+        let je = (jb + tile).min(j1);
+        for i in 0..m {
+            let ar = &a[i * k..(i + 1) * k];
+            for j in jb..je {
+                let acc = dot_i8(ar, &b[j * k..(j + 1) * k]);
+                // vmulq_f32(vcvtq_f32_s32(acc), multiplier) [+ vaddq_f32 bias]
+                let v = acc as f32 * unquant;
+                out[i * ostride + (j - j0)] = match bias {
+                    Some(bs) => v + bs[j],
+                    None => v,
+                };
+            }
+        }
+    }
 }
 
 /// Float GEMM as ruy's generic arm64 kernel (`KernelFloatNeon`, used for
