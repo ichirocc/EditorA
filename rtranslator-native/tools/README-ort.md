@@ -91,3 +91,4 @@ NLLB models under EXTENDED, and NLLB/Whisper with 8 threads, are identical to th
 interpreter.
 **Whisper encoder end-to-end bit-exact (601/601) against the cortex-a710 reference.**
 All 9 RTranslator ONNX models (NLLB x4, Whisper x5 incl. detokenizer) are now reproduced.
+NLLB embed_and_lm_head with use_lm_head=false (embedding branch): bit-exact (a710, EXTENDED).
