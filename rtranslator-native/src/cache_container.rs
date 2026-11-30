@@ -58,6 +58,10 @@ impl CacheContainer {
     /// # Safety
     /// All slots must have been filled with valid buffers.
     pub unsafe fn reorder(&mut self, indexes: &[i32]) {
+        // More indexes than batch rows would write past the end of the Java
+        // buffers in the second phase (undefined behaviour in the C++ too).
+        assert!(indexes.len() <= self.dim2, "reorder: {} indexes for batch size {}", indexes.len(), self.dim2);
+        assert!(indexes.iter().all(|&v| v >= 0 && (v as usize) < self.dim2), "reorder index out of range");
         if indexes.iter().enumerate().all(|(i, &v)| v as usize == i) {
             return;
         }
@@ -120,5 +124,20 @@ mod tests {
             c.reorder(&[0, 1]);
         }
         assert!(buf.iter().all(|&v| v == 1.0));
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    #[test]
+    #[should_panic(expected = "indexes for batch size")]
+    fn too_many_indexes_is_rejected() {
+        let mut buf = vec![0.0f32; 2 * 4];
+        let mut c = CacheContainer::new(1, 2, 1, 1, 4);
+        unsafe {
+            c.insert(0, buf.as_mut_ptr());
+            c.reorder(&[1, 0, 0]);
+        }
     }
 }

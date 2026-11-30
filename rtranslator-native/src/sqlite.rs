@@ -138,7 +138,8 @@ impl Database {
             }
         };
         let Some(local_bytes) = page.get(pos..pos + local) else { return err("cell overflows page") };
-        let mut out = Vec::with_capacity(p);
+        // cap the reservation: a corrupt payload size must not allocate unbounded memory
+        let mut out = Vec::with_capacity(p.min(self.page_count as usize * self.page_size));
         out.extend_from_slice(local_bytes);
         if local < p {
             let mut next = be(&page[pos + local..pos + local + 4]) as u32;

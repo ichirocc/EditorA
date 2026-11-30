@@ -722,6 +722,8 @@ pub struct DecoderState {
 impl DecoderState {
     /// Keeps only the given active rows (batch purging), in order.
     pub fn select(&mut self, keep: &[usize], d: usize) {
+        // Cached cross-attention K/V belong to the old row set.
+        self.context_kv.iter_mut().for_each(|c| *c = None);
         for l in &mut self.layers {
             match l {
                 LayerState::Ssru(cell) => {
