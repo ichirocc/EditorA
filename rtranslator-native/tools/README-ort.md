@@ -24,3 +24,8 @@ is on hold; the phone is the target).
   reciprocal-square-root estimates (FRECPE/FRSQRTE + FRECPS/FRSQRTS Newton
   steps). Next: emulate those instructions and fit the step count.
 * `probe.py` runs any single operator on the arm64 build with crafted inputs.
+
+## LayerNorm (solved)
+Located via RTTI (`LayerNormImpl::ComputeWithoutContext<float,float>` invoker 0x5b2500 ->
+ComputeJob 0xdab2e0). arm64 ORT 1.30.0 uses Welford: `d=x-mean; mean+=d/(i+1); m2=fma(d,x-mean,m2)`,
+`std=sqrt(m2/N+eps)`, `y=fma(gamma,(x-mean)/std,beta)`. Now bit-exact on all NLLB encoder LayerNorms.

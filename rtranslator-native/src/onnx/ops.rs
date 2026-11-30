@@ -616,16 +616,22 @@ fn layer_norm(node: &Node, ins: &[Option<&Tensor>], _skip: Option<()>) -> R {
     let axis = norm_axis(node.attr_i("axis", -1), a.shape.len())?;
     let d: usize = a.shape[axis..].iter().product();
     let mut out = vec![0.0f32; x.len()];
+    // arm64 onnxruntime 1.30.0 kernel: Welford online mean/variance,
+    // std = sqrt(var + eps), y = fma(gamma, (x - mean) / std, beta).
     for (r, row) in x.chunks(d).enumerate() {
-        let mean = row.iter().sum::<f32>() / d as f32;
-        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
-        let inv = 1.0 / (var + eps).sqrt();
+        let (mut mean, mut m2) = (0.0f32, 0.0f32);
+        for (i, &v) in row.iter().enumerate() {
+            let delta = v - mean;
+            mean += delta / (i + 1) as f32;
+            m2 = delta.mul_add(v - mean, m2);
+        }
+        let std = (m2 / d as f32 + eps).sqrt();
         for i in 0..d {
-            let mut y = (row[i] - mean) * inv * gamma[i];
-            if let Some(b) = beta {
-                y += b[i];
-            }
-            out[r * d + i] = y;
+            let n = (row[i] - mean) / std;
+            out[r * d + i] = match beta {
+                Some(b) => gamma[i].mul_add(n, b[i]),
+                None => n * gamma[i],
+            };
         }
     }
     Ok(vec![Tensor::f32(a.shape.clone(), out)])
