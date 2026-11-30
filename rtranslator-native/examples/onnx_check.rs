@@ -46,6 +46,7 @@ fn main() {
     for (k, v) in &g.initializers { env.insert(k.clone(), v.clone()); }
     for (k, v) in &refs { env.entry(k.clone()).or_insert_with(|| v.clone()); }
     let mut worst: Vec<(f32, String)> = Vec::new();
+    let mut inexact_by_op: std::collections::BTreeMap<String, usize> = Default::default();
     for node in &g.nodes {
         let ins: Vec<Option<&Tensor>> = node.inputs.iter().map(|n| if n.is_empty() { None } else { env.get(n) }).collect();
         match rtranslator_native::onnx::ops::run_node(node, &ins, &env) {
@@ -58,6 +59,7 @@ fn main() {
                     _ => f32::INFINITY,
                 };
                 if d < 1e-3 { close += 1 } else { bad += 1 }
+                *inexact_by_op.entry(node.op_type.clone()).or_insert(0usize) += 1;
                 worst.push((d, format!("{} {} {:?} vs {:?}", node.op_type, name, t.shape, r.shape)));
             }
         }
@@ -65,5 +67,6 @@ fn main() {
     worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     println!("nodes outputs: exact {exact}, close {close}, wrong {bad}");
     for (d, w) in worst.iter().take(6) { println!("  max rel diff {d:.3e}: {w}"); }
+    println!("  not bit-exact by op: {inexact_by_op:?}");
     for (k, v) in &unsupported { println!("  not yet implemented: {k} x{v}"); }
 }
