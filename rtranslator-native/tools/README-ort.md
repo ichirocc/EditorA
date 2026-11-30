@@ -89,3 +89,5 @@ the default (all-core) intra-op thread count. `ort_dump_arm` now takes optlevel 
 constant-folds Concat nodes in the NLLB graphs (no numeric fusions); final outputs of all
 NLLB models under EXTENDED, and NLLB/Whisper with 8 threads, are identical to the Rust
 interpreter.
+**Whisper encoder end-to-end bit-exact (601/601) against the cortex-a710 reference.**
+All 9 RTranslator ONNX models (NLLB x4, Whisper x5 incl. detokenizer) are now reproduced.
