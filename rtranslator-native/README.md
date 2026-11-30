@@ -105,3 +105,28 @@ cd RTranslator && git apply /path/to/rtranslator-use-rust-native.patch
   Real-device timing is still to be measured.
 * Bergamot options RTranslator does not use are rejected explicitly:
   beam size > 1, float32 (non-intgemm) models, HTML mode, quality scores.
+
+
+## ONNX Runtime replacement (Java drop-in)
+
+`java/ai/onnxruntime/` is a drop-in replacement of the `ai.onnxruntime` Java
+API RTranslator uses (`OrtEnvironment`, `OrtSession` + `SessionOptions` +
+`Result`, `OnnxTensor`, `OnnxValue`, `OnnxJavaType`, `OrtException`,
+`extensions.OrtxPackage`), including the private members RTranslator reaches
+by reflection (`OnnxTensor.getBuffer()`, `Result(String[], OnnxValue[],
+boolean[])`). Sessions run on the Rust interpreter through `src/jni_ort.rs`;
+string outputs are created with `NewStringUTF` like onnxruntime's binding.
+Session options are accepted and ignored: results were verified to be
+identical for the options RTranslator uses (EXTENDED_OPT / NO_OPT, any thread
+count).
+
+Host test (`jni-test/ort/OrtShimTest.java`): all four NLLB models run through
+the Java API give outputs byte-identical to arm64 onnxruntime 1.30.0
+(cortex-a710 / SVE2 reference, EXTENDED_OPT).
+
+`integration/make-patch.sh /path/to/RTranslator` regenerates
+`integration/rtranslator-use-rust-native.patch`, which removes the CMake build
+and the onnxruntime-android / onnxruntime-extensions-android dependencies,
+loads `librtranslator_native.so` everywhere, and adds the Java package and the
+arm64 library. The patched app was not built here (no Android SDK); the
+classes that use the ORT API were compile-checked against the drop-in.
