@@ -221,6 +221,19 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
     guard(&mut env, |_| Ok(Box::into_raw(Box::new(SpHandle::None)) as jlong))
 }
 
+/// MagiTranslator addition: frees the processor (C++: `delete processor`).
+/// The Java side guarantees it is called at most once per handle.
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_SentencePieceProcessorJava_destroyNative(
+    _env: JNIEnv,
+    _this: JObject,
+    ptr: jlong,
+) {
+    if ptr != 0 {
+        drop(unsafe { Box::from_raw(ptr as *mut SpHandle) });
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_SentencePieceProcessorJava_LoadNative(
     mut env: JNIEnv,
