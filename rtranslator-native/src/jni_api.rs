@@ -88,19 +88,6 @@ pub(crate) fn new_string_array(env: &mut JNIEnv, items: &[String]) -> Result<job
     Ok(arr.into_raw())
 }
 
-pub(crate) fn read_string_array(env: &mut JNIEnv, arr: &JObjectArray) -> Result<Vec<String>, String> {
-    let n = env.get_array_length(arr).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        let o = env.get_object_array_element(arr, i).map_err(|e| e.to_string())?;
-        let js = JString::from(o);
-        let b = jstring_bytes(env, &js)?;
-        out.push(mutf8_to_string(&b));
-        env.delete_local_ref(js).map_err(|e| e.to_string())?;
-    }
-    Ok(out)
-}
-
 fn read_int_array(env: &mut JNIEnv, arr: &JIntArray) -> Result<Vec<i32>, String> {
     let n = env.get_array_length(arr).map_err(|e| e.to_string())? as usize;
     let mut v = vec![0i32; n];
@@ -470,6 +457,101 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
 ) {
     guard(&mut env, |_| {
         dict_service().cleanup();
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// BergamotTranslator (static methods, global service like the C++ file)
+// ---------------------------------------------------------------------------
+
+fn bergamot_service() -> &'static crate::bergamot::BergamotService {
+    static S: std::sync::OnceLock<crate::bergamot::BergamotService> = std::sync::OnceLock::new();
+    S.get_or_init(crate::bergamot::BergamotService::new)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_BergamotTranslator_initializeServiceNative(
+    mut env: JNIEnv,
+    _class: JClass,
+) {
+    guard(&mut env, |_| {
+        let _ = bergamot_service();
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_BergamotTranslator_loadModelIntoCacheNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    to_eng_cfg: JString,
+    from_eng_cfg: JString,
+    lang: JString,
+) {
+    guard(&mut env, |env| {
+        let to = mutf8_to_string(&jstring_bytes(env, &to_eng_cfg)?);
+        let from = mutf8_to_string(&jstring_bytes(env, &from_eng_cfg)?);
+        let l = mutf8_to_string(&jstring_bytes(env, &lang)?);
+        bergamot_service().load_model_into_cache(&to, &from, &l)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_BergamotTranslator_unloadModelFromCacheNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    lang: JString,
+) {
+    guard(&mut env, |env| {
+        let l = mutf8_to_string(&jstring_bytes(env, &lang)?);
+        bergamot_service().unload_model_from_cache(&l);
+        Ok(())
+    })
+}
+
+/// Inputs are passed on as the Modified UTF-8 bytes the C++ code received
+/// from `GetStringUTFChars`, so behaviour (including on supplementary
+/// characters) is the same.
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_BergamotTranslator_translateMultipleNative(
+    mut env: JNIEnv,
+    _class: JClass,
+    inputs: JObjectArray,
+    src_lang: JString,
+    trg_lang: JString,
+) -> jobjectArray {
+    guard(&mut env, |env| {
+        let n = env.get_array_length(&inputs).map_err(|e| e.to_string())?;
+        let mut texts = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let o = env.get_object_array_element(&inputs, i).map_err(|e| e.to_string())?;
+            let js = JString::from(o);
+            texts.push(jstring_bytes(env, &js)?);
+            env.delete_local_ref(js).map_err(|e| e.to_string())?;
+        }
+        let s = mutf8_to_string(&jstring_bytes(env, &src_lang)?);
+        let t = mutf8_to_string(&jstring_bytes(env, &trg_lang)?);
+        let out = bergamot_service().translate_multiple(texts, &s, &t)?;
+        // NewStringUTF stops at the first NUL, as with c_str() in C++.
+        let out: Vec<String> = out
+            .into_iter()
+            .map(|b| {
+                let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                mutf8_to_string(&b[..end])
+            })
+            .collect();
+        new_string_array(env, &out)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_BergamotTranslator_cleanupNative(
+    mut env: JNIEnv,
+    _class: JClass,
+) {
+    guard(&mut env, |_| {
+        bergamot_service().cleanup();
         Ok(())
     })
 }
