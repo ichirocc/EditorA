@@ -107,3 +107,14 @@ arm64 1.31.1 (PyPI aarch64 wheel; /home/user/ref/ort-arm-1311) gives byte-identi
   (fused for the d%4 tail), x / sqrt(ms+eps) * gamma.
 - Pow (2 -> x*x), Sqrt, Neg, Abs, Min, Greater/Less/LessOrEqual, And, Range, Flatten, ScatterND.
 tools/specs/mk_ops2.py test model: 21/21 outputs bit-exact. Still missing: MatMulNBits.
+
+## MatMulNBits (accuracy_level 4), arm64 1.31.1 with i8mm — src/onnx/quant.rs
+Found by tracing executed translation blocks (`qemu -d exec,nochain -dfilter <lib range>`) and gdb
+breakpoints (library base 0x400000870000 under qemu-user), then dumping the packed operands.
+- 4 bit (MADLAD): smmla kernel (0x120e3c0). A quantised per 128-block: r = 127/amax,
+  q = rne(a*r), sa = 1/r (not amax/127!), Aterm = sa*sum(q); B as (w-8)*16 with scale sb/16 and
+  Bterm = sb*(8-zp). Per block: acc = fma(Bterm, Aterm, acc); acc = fma(float(dot), (sb/16)*sa, acc).
+- 8 bit (HY-MT): usdot kernel (0xec0c6c), quantiser 0xbc72ec: sa = amax/127, unsigned w;
+  acc = fma(float(sum q*w), sb*sa, acc) over blocks; correction SGEMM sum_b fma(sa*sum(q), -(zp*sb))
+  added at the end (corr + acc).
+Probe cases (M = 1/3/5/8): bit-exact.

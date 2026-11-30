@@ -214,3 +214,140 @@ pub fn conv_integer(node: &super::model::Node, ins: &[Option<&Tensor>]) -> R {
     shape.extend(osp);
     Ok(vec![Tensor { shape, data: Data::I32(out) }])
 }
+
+/// com.microsoft.MatMulNBits with accuracy_level 4 (int8 activations), as
+/// onnxruntime 1.31.1 runs it on arm64 with i8mm (Pixel 10: Tensor G5):
+/// * 4 bit: A is quantised per K-block (q = rne(a * 127/amax), sa = 1/(127/amax)),
+///   per block acc = fma(sb*(8-zp), sa*sum(q), acc) then
+///   acc = fma(float(16*sum(q*(w-8))), (sb/16)*sa, acc)  (smmla kernel);
+/// * 8 bit: sa = amax/127, acc = fma(float(sum(q*w)), sb*sa, acc) over blocks
+///   (usdot kernel), plus a correction sum_b fma(sa*sum(q), -(zp*sb)) added at the end.
+pub fn matmul_nbits(node: &super::model::Node, ins: &[Option<&Tensor>]) -> R {
+    let a = ins[0].ok_or("missing A")?;
+    let x = a.as_f32()?;
+    let k = node.attr_i("K", 0) as usize;
+    let n = node.attr_i("N", 0) as usize;
+    let bits = node.attr_i("bits", 4) as usize;
+    let bl = node.attr_i("block_size", 0) as usize;
+    if node.attr_i("accuracy_level", 0) != 4 {
+        return Err("MatMulNBits: only accuracy_level 4 is supported".into());
+    }
+    if !(bits == 4 || bits == 8) || bl == 0 || k % bl != 0 {
+        return Err(format!("MatMulNBits: unsupported bits {bits} / block {bl} / K {k}"));
+    }
+    let nb = k / bl;
+    let bdata = match &ins[1].ok_or("missing B")?.data {
+        Data::U8(v) => v,
+        _ => return Err("MatMulNBits: B must be uint8".into()),
+    };
+    let scales = ins[2].ok_or("missing scales")?.as_f32()?;
+    let zpt = ins.get(3).copied().flatten();
+    let zps: Vec<u8> = match zpt.map(|t| &t.data) {
+        Some(Data::U8(v)) => v.clone(),
+        None => vec![],
+        _ => return Err("MatMulNBits: zero points must be uint8".into()),
+    };
+    let bias = ins.get(5).copied().flatten().map(|t| t.as_f32()).transpose()?;
+    if ins.get(4).copied().flatten().is_some() {
+        return Err("MatMulNBits: g_idx is not supported".into());
+    }
+    let mid = 1i32 << (bits - 1);
+    let zp_of = |j: usize, b: usize| -> i32 {
+        if zps.is_empty() {
+            return mid;
+        }
+        if bits == 4 {
+            let per = (nb + 1) / 2;
+            let byte = zps[j * per + b / 2];
+            (if b % 2 == 0 { byte & 15 } else { byte >> 4 }) as i32
+        } else {
+            zps[j * nb + b] as i32
+        }
+    };
+    let blob = bl * bits / 8;
+    let w_of = |j: usize, kk: usize| -> i32 {
+        let b = kk / bl;
+        let o = kk % bl;
+        let base = (j * nb + b) * blob;
+        if bits == 4 {
+            let byte = bdata[base + o / 2];
+            (if o % 2 == 0 { byte & 15 } else { byte >> 4 }) as i32
+        } else {
+            bdata[base + o] as i32
+        }
+    };
+    if a.shape.last() != Some(&k) {
+        return Err("MatMulNBits: A's last dimension must be K".into());
+    }
+    let m = x.len() / k.max(1);
+    // Unpack B once to i8-range values (w - 8 for 4 bit, w for 8 bit) per column.
+    let wcol: Vec<i16> = (0..n * k).map(|idx| {
+        let (j, kk) = (idx / k, idx % k);
+        let w = w_of(j, kk);
+        (if bits == 4 { w - 8 } else { w }) as i16
+    }).collect();
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        let row = &x[i * k..(i + 1) * k];
+        // A quantisation per block.
+        let mut q = vec![0i32; k];
+        let mut sa = vec![0.0f32; nb];
+        let mut at = vec![0.0f32; nb];
+        for b in 0..nb {
+            let blk = &row[b * bl..(b + 1) * bl];
+            let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let r = if amax != 0.0 { 127.0f32 / amax } else { 0.0 };
+            let s = if bits == 4 { if r != 0.0 { 1.0 / r } else { 0.0 } } else { amax / 127.0 };
+            let mut sum = 0i32;
+            for (t, &v) in blk.iter().enumerate() {
+                let qv = (v * r).round_ties_even().clamp(-128.0, 127.0) as i32;
+                let qv = if bits == 4 { qv.max(-127) } else { qv };
+                q[b * bl + t] = qv;
+                sum += qv;
+            }
+            sa[b] = s;
+            at[b] = s * sum as f32;
+        }
+        let orow = &mut out[i * n..(i + 1) * n];
+        super::par::for_column_chunks(orow, 1, n, |j0, j1, o| {
+            for j in j0..j1 {
+                let wc = &wcol[j * k..(j + 1) * k];
+                let mut acc = 0.0f32;
+                if bits == 4 {
+                    for b in 0..nb {
+                        let sb = scales[j * nb + b];
+                        let bt = sb * (8 - zp_of(j, b)) as f32;
+                        acc = bt.mul_add(at[b], acc);
+                        let mut dot = 0i32;
+                        for t in b * bl..(b + 1) * bl {
+                            dot += q[t] * wc[t] as i32;
+                        }
+                        acc = ((dot * 16) as f32).mul_add((sb / 16.0) * sa[b], acc);
+                    }
+                } else {
+                    for b in 0..nb {
+                        let sb = scales[j * nb + b];
+                        let mut dot = 0i32;
+                        for t in b * bl..(b + 1) * bl {
+                            dot += q[t] * wc[t] as i32;
+                        }
+                        acc = (dot as f32).mul_add(sb * sa[b], acc);
+                    }
+                    let mut corr = 0.0f32;
+                    for b in 0..nb {
+                        let bz = -((zp_of(j, b) as f32) * scales[j * nb + b]);
+                        corr = at[b].mul_add(bz, corr);
+                    }
+                    acc = corr + acc;
+                }
+                if let Some(bv) = bias {
+                    acc += bv[j];
+                }
+                o[j - j0] = acc;
+            }
+        });
+    }
+    let mut shape = a.shape.clone();
+    *shape.last_mut().unwrap() = n;
+    Ok(vec![Tensor::f32(shape, out)])
+}

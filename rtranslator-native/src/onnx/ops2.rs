@@ -402,6 +402,7 @@ pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
         ("" | "ai.onnx", "ReduceMean") => reduce_mean(node, ins),
         ("" | "ai.onnx", "SimplifiedLayerNormalization") => simplified_layer_norm(node, ins),
         ("com.microsoft", "SkipSimplifiedLayerNormalization") => skip_simplified_layer_norm(node, ins),
+        ("com.microsoft", "MatMulNBits") => super::quant::matmul_nbits(node, ins),
         _ => return None,
     };
     Some(r)

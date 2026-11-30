@@ -36,5 +36,7 @@ def probe(op, inputs, n_out=1, attrs=None, domain='', initializers=None, opset=1
         with open(ip, "wb") as f:
             for k, v in inputs: _write(f, "@in:" + k, v)
         subprocess.run(["qemu-aarch64"] + (["-cpu", os.environ["QEMU_CPU"]] if os.environ.get("QEMU_CPU") else []) + ["-L", "/usr/aarch64-linux-gnu", HARNESS, mp, ip, op_], check=True, capture_output=True)
+        if os.environ.get("PROBE_KEEP"):
+            import shutil; shutil.copy(mp, os.environ["PROBE_KEEP"] + ".onnx"); shutil.copy(ip, os.environ["PROBE_KEEP"] + ".in.bin")
         r = _read(op_)
     return [r[o] for o in outs]
