@@ -1,2 +1,3 @@
 target/
 jni-test/out/
+__pycache__/

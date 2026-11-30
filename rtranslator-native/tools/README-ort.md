@@ -14,3 +14,13 @@ reproduced from the official `onnxruntime==1.30.0` manylinux aarch64 wheel
 
 `ort_dump.py` does the same with the x86 onnxruntime Python package (x86 work
 is on hold; the phone is the target).
+
+## Findings so far (arm64 onnxruntime 1.30.0)
+
+* LayerNormalization: per element the output is `(x - mean) / std`-like, but
+  `mean` and `std` are NOT IEEE `sum/N` and `sqrt`: for a row of 1023 ones and
+  one zero (N = 1024) the kernel's mean is 0x1.ff7ffap-1 (0.99902326), 3 ulps
+  below the exactly representable 1023/1024. This points to NEON reciprocal /
+  reciprocal-square-root estimates (FRECPE/FRSQRTE + FRECPS/FRSQRTS Newton
+  steps). Next: emulate those instructions and fit the step count.
+* `probe.py` runs any single operator on the arm64 build with crafted inputs.
