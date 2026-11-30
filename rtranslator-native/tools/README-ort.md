@@ -81,3 +81,11 @@ see tools/smx_sve.py). The Rust interpreter defaults to this SVE path
 (`RTRANSLATOR_ORT_NEON=1` restores the NEON kernels).
 All NLLB models and Whisper initializer/decoder/cache-initializer: end-to-end bit-exact
 against the a710 reference.
+
+## App session conditions
+RTranslator creates NLLB sessions with EXTENDED_OPT and Whisper sessions with NO_OPT, with
+the default (all-core) intra-op thread count. `ort_dump_arm` now takes optlevel 0|1|2|99,
+`ORT_THREADS=n` and `ORT_OPTIMIZED_OUT=path`. On arm64 ORT 1.30.0, EXTENDED only
+constant-folds Concat nodes in the NLLB graphs (no numeric fusions); final outputs of all
+NLLB models under EXTENDED, and NLLB/Whisper with 8 threads, are identical to the Rust
+interpreter.

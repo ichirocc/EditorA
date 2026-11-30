@@ -40,7 +40,10 @@ reproduced in its deterministic form:
 
 * ruy picks a different float kernel on in-order (A55-like) and X1 cores,
   and those kernels round differently, so the base's results depend on
-  which CPU core runs the thread; the generic kernel is reproduced;
+  which CPU core runs the thread; the generic kernel is reproduced. On the
+  target phone (Pixel 10 Pro XL: Cortex-X4/A725/A520) no core is A55-ish or
+  X1, so ruy uses this kernel on every core and the reproduction is exact
+  regardless of scheduling;
 * bergamot orders sentences of *different* requests by heap address
   (`shared_ptr` comparison). RTranslator always passes a single text, for
   which ordering is by sentence index and fully deterministic.

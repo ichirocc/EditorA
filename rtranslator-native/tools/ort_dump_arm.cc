@@ -1,9 +1,11 @@
 // arm64 reference harness: runs a model (with all intermediates exposed as
 // outputs) on onnxruntime's aarch64 build and writes inputs + every value in
 // the dump format of ort_dump.py. Run under qemu-aarch64.
-// usage: ort_dump_arm model_all.onnx inputs.bin out.bin [optlevel 0|99]
+// usage: ort_dump_arm model_all.onnx inputs.bin out.bin [optlevel 0|1|2|99]
+// (ORT_OPTIMIZED_OUT=path saves the optimized graph)
 #include <onnxruntime_cxx_api.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -23,8 +25,10 @@ static void write(FILE* f, const std::string& name, int code, const std::vector<
 }
 int main(int argc, char** argv) {
   Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "dump");
-  Ort::SessionOptions so; so.SetIntraOpNumThreads(1);
-  so.SetGraphOptimizationLevel(argc > 4 && atoi(argv[4]) == 99 ? ORT_ENABLE_ALL : ORT_DISABLE_ALL);
+  Ort::SessionOptions so; so.SetIntraOpNumThreads(getenv("ORT_THREADS") ? atoi(getenv("ORT_THREADS")) : 1);
+  int lvl = argc > 4 ? atoi(argv[4]) : 0;
+  so.SetGraphOptimizationLevel(lvl == 99 ? ORT_ENABLE_ALL : lvl == 2 ? ORT_ENABLE_EXTENDED : lvl == 1 ? ORT_ENABLE_BASIC : ORT_DISABLE_ALL);
+  if (const char* o = getenv("ORT_OPTIMIZED_OUT")) so.SetOptimizedModelFilePath(o);
   Ort::Session sess(env, argv[1], so);
   auto ins = read(argv[2]);
   Ort::MemoryInfo mi = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
