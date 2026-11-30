@@ -4,6 +4,7 @@
 
 pub mod model;
 pub mod ops;
+pub mod contrib;
 pub mod quant;
 pub mod signal;
 pub mod tensor;

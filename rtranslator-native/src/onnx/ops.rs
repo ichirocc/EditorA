@@ -63,6 +63,7 @@ pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Te
         ("com.microsoft", "DynamicQuantizeMatMul") => super::quant::dynamic_quantize_matmul(ins),
         ("com.microsoft", "MatMulIntegerToFloat") => super::quant::matmul_integer_to_float(ins),
         ("com.microsoft", "Gelu") => unary_f32(ins, |x| (0.5 * x) * (mlas_erf(x * std::f32::consts::FRAC_1_SQRT_2) + 1.0)),
+        ("ai.onnx.contrib", "BpeDecoder") => super::contrib::bpe_decoder(node, ins),
         ("com.microsoft", "SkipLayerNormalization") => skip_layer_norm(node, ins),
         (d, op) => Err(format!("operator {d}::{op} is not implemented yet")),
     }
