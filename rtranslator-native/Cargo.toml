@@ -1,0 +1,22 @@
+[package]
+name = "rtranslator_native"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust replacement for RTranslator's C++ NDK layer (SentencePiece, fastText, Bergamot/Marian, DictionaryTranslator, CacheContainer)"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+jni = ["dep:jni"]
+
+[dependencies]
+jni = { version = "0.21", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
