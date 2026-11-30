@@ -59,6 +59,13 @@ fn main() {
                     _ => f32::INFINITY,
                 };
                 if d < 1e-3 { close += 1 } else { bad += 1 }
+                if std::env::var("CHECK_OP").ok().as_deref() == Some(node.op_type.as_str()) {
+                    if let (Data::F32(x), Data::F32(y)) = (&t.data, &r.data) {
+                        let nd = x.iter().zip(y).filter(|(p, q)| p != q).count();
+                        let first = x.iter().zip(y).position(|(p, q)| p != q).unwrap_or(0);
+                        println!("  {name}: {nd}/{} differ; first @{first}: ours {:e} ref {:e}", x.len(), x[first], y[first]);
+                    }
+                }
                 *inexact_by_op.entry(node.op_type.clone()).or_insert(0usize) += 1;
                 worst.push((d, format!("{} {} {:?} vs {:?}", node.op_type, name, t.shape, r.shape)));
             }

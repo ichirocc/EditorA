@@ -29,3 +29,14 @@ is on hold; the phone is the target).
 Located via RTTI (`LayerNormImpl::ComputeWithoutContext<float,float>` invoker 0x5b2500 ->
 ComputeJob 0xdab2e0). arm64 ORT 1.30.0 uses Welford: `d=x-mean; mean+=d/(i+1); m2=fma(d,x-mean,m2)`,
 `std=sqrt(m2/N+eps)`, `y=fma(gamma,(x-mean)/std,beta)`. Now bit-exact on all NLLB encoder LayerNorms.
+
+## IMPORTANT: emulated CPU selects kernels
+qemu-aarch64's default `-cpu max` has SVE/SME, so ORT picks SVE MLAS kernels. Phones
+without SVE (most Snapdragon Android) use NEON kernels: generate references with
+`qemu-aarch64 -cpu cortex-a76` (probe.py honours `QEMU_CPU`). Reference: nllb_enc_a76.bin.
+
+## Softmax (solved)
+MlasComputeSoftmax: max; exp via MLAS polynomial (constant table at file offset 0x13586f0:
+poly 0x3ab4a000,0x3c092f6e,0x3d2aadad,0x3e2aaa28,0x3efffffb,1,1; clamp -88.3762589);
+sum: 4x(4-lane) accumulators for >=16, 4-lane loop, reduce (l0+l1)+(l2+l3), scalar tail;
+output *= 1/sum. Bit-exact on 1200 random rows and all NLLB encoder Softmax nodes.

@@ -594,15 +594,7 @@ fn softmax(node: &Node, ins: &[Option<&Tensor>]) -> R {
     let d = a.shape[axis];
     let mut out = x.to_vec();
     for row in out.chunks_mut(d.max(1)) {
-        let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let mut s = 0.0f32;
-        for v in row.iter_mut() {
-            *v = (*v - m).exp();
-            s += *v;
-        }
-        for v in row.iter_mut() {
-            *v /= s;
-        }
+        mlas_softmax_row(row);
     }
     Ok(vec![Tensor::f32(a.shape.clone(), out)])
 }
@@ -710,4 +702,52 @@ fn if_(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Tensor>) ->
     let mut env = HashMap::new();
     super::run_graph(g, &mut env, Some(scope))?;
     g.outputs.iter().map(|o| env.get(o).cloned().ok_or_else(|| format!("If branch output {o} missing"))).collect()
+}
+
+/// MLAS exp polynomial as used by MlasComputeSumExpF32Kernel (arm64 NEON).
+fn mlas_exp_sum(v: f32) -> f32 {
+    let x = v.max(-88.376_26_f32);
+    let bias = 12582912.0f32;
+    let biased = x.mul_add(std::f32::consts::LOG2_E, bias);
+    let m = biased - bias;
+    let mut r = m.mul_add(-6.931_457_5e-1, x);
+    r = m.mul_add(-1.428_606_8e-6, r);
+    let normal = f32::from_bits((biased.to_bits() << 23).wrapping_add(0x3f80_0000));
+    let mut p = f32::from_bits(0x3ab4_a000); // 0x1.694000p-10
+    p = p.mul_add(r, f32::from_bits(0x3c09_2f6e)); // 0x1.125edcp-7
+    p = p.mul_add(r, f32::from_bits(0x3d2a_adad)); // 0x1.555b5ap-5
+    p = p.mul_add(r, f32::from_bits(0x3e2a_aa28)); // 0x1.555450p-3
+    p = p.mul_add(r, f32::from_bits(0x3eff_fffb)); // 0x1.fffff6p-2
+    p = p.mul_add(r, 1.0);
+    p = p.mul_add(r, 1.0);
+    p * normal
+}
+
+/// MlasComputeSoftmax (non-log) for one row: max, sum of exp with MLAS's
+/// 4x4-lane accumulation order, then multiply by the reciprocal sum.
+fn mlas_softmax_row(row: &mut [f32]) {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in row.iter() { mx = mx.max(v); }
+    let neg = -mx;
+    let n = row.len();
+    let mut i = 0;
+    let mut acc = [0.0f32; 4];
+    if n >= 16 {
+        let mut a = [[0.0f32; 4]; 4];
+        while n - i >= 16 {
+            for (k, ak) in a.iter_mut().enumerate() {
+                for l in 0..4 { let e = mlas_exp_sum(row[i + 4 * k + l] + neg); row[i + 4 * k + l] = e; ak[l] += e; }
+            }
+            i += 16;
+        }
+        for l in 0..4 { acc[l] = (a[0][l] + a[1][l]) + (a[2][l] + a[3][l]); }
+    }
+    while n - i >= 4 {
+        for l in 0..4 { let e = mlas_exp_sum(row[i + l] + neg); row[i + l] = e; acc[l] += e; }
+        i += 4;
+    }
+    let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    while i < n { let e = mlas_exp_sum(row[i] + neg); row[i] = e; s += e; i += 1; }
+    let inv = 1.0 / s;
+    for v in row.iter_mut() { *v *= inv; }
 }
