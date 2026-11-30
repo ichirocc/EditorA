@@ -4,7 +4,7 @@ exact arithmetic.  probe(op_type, inputs: list[(name, array)], outputs: n,
 attrs={}, domain='', initializers={})"""
 import os, struct, subprocess, tempfile, numpy as np, onnx
 from onnx import helper, numpy_helper, TensorProto
-HARNESS = "/home/user/ref/ort-arm/ort_dump_arm"
+HARNESS = os.environ.get("ORT_HARNESS", "/home/user/ref/ort-arm-1311/ort_dump_arm")
 NP2ONNX = {np.dtype('float32'): TensorProto.FLOAT, np.dtype('int64'): TensorProto.INT64, np.dtype('int32'): TensorProto.INT32,
            np.dtype('uint8'): TensorProto.UINT8, np.dtype('int8'): TensorProto.INT8, np.dtype('bool'): TensorProto.BOOL}
 CODES = {np.dtype('float32'): 1, np.dtype('int64'): 7, np.dtype('int32'): 6, np.dtype('bool'): 9, np.dtype('uint8'): 2, np.dtype('int8'): 3}

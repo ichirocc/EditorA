@@ -4,6 +4,7 @@
 
 pub mod model;
 pub mod ops;
+pub mod ops2;
 pub mod par;
 pub mod contrib;
 pub mod quant;

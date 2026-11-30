@@ -24,6 +24,9 @@ fn norm_axis(a: i64, rank: usize) -> Result<usize, String> {
 }
 
 pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &[&HashMap<String, Tensor>]) -> R {
+    if let Some(r) = super::ops2::run(node, ins) {
+        return r;
+    }
     let dom = node.domain.as_str();
     match (dom, node.op_type.as_str()) {
         ("" | "ai.onnx", op) => match op {

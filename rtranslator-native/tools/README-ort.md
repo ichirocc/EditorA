@@ -92,3 +92,18 @@ interpreter.
 **Whisper encoder end-to-end bit-exact (601/601) against the cortex-a710 reference.**
 All 9 RTranslator ONNX models (NLLB x4, Whisper x5 incl. detokenizer) are now reproduced.
 NLLB embed_and_lm_head with use_lm_head=false (embedding branch): bit-exact (a710, EXTENDED).
+
+## onnxruntime 1.31.1 (MagiTranslator's version)
+arm64 1.31.1 (PyPI aarch64 wheel; /home/user/ref/ort-arm-1311) gives byte-identical outputs to
+1.30.0 for every NLLB/Whisper model, so all previous results carry over.
+
+## MADLAD / HY-MT operators (src/onnx/ops2.rs), verified on 1.31.1 / cortex-a710
+- Tanh, Sigmoid: MLAS rational approximations (constant tables at 0x135b100 / 0x135b138).
+- Sin, Cos: Eigen psincos_float (FMA variant), packets of 4, scalar libm tail.
+- ReduceMean (last axis): Eigen redux with alignment: each row starts (row*D mod 4) floats after a
+  16-byte boundary, leading elements up to alignment are scalar, 2 packet accumulators,
+  reduce (l0+l1)+(l2+l3), then head and tail added in order; / D.
+- SimplifiedLayerNormalization / SkipSimplifiedLayerNormalization: sum of rounded squares in order
+  (fused for the d%4 tail), x / sqrt(ms+eps) * gamma.
+- Pow (2 -> x*x), Sqrt, Neg, Abs, Min, Greater/Less/LessOrEqual, And, Range, Flatten, ScatterND.
+tools/specs/mk_ops2.py test model: 21/21 outputs bit-exact. Still missing: MatMulNBits.
