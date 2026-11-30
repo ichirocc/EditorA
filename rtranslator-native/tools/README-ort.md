@@ -52,3 +52,7 @@ exact int32 accumulation, y = acc * (a_scale*b_scale[j]) (+bias).
 **NLLB encoder end-to-end (E2E=1 onnx_check): all 672 intermediates and the output bit-identical
 to arm64 ORT 1.30.0 (cortex-a76).** MatMulIntegerToFloat / DynamicQuantizeLinear still to be
 verified on the decoder.
+
+## NLLB: all models end-to-end bit-exact (cortex-a76 reference)
+encoder 672, decoder 1087, cache_initializer 87, embed_and_lm_head 5 intermediates — all identical,
+graph outputs identical. Input specs in tools/specs/.
