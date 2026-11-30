@@ -88,8 +88,10 @@ const C_EXP_P: [f32; 6] = [
 pub fn exp_ps(x: f32) -> f32 {
     let mut x = vmin(x, C_EXP_HI);
     x = vmax(x, C_EXP_LO);
-    // vmlaq_f32 is not fused: 0.5 + x * LOG2EF with two roundings.
-    let fx = 0.5f32 + x * C_LOG2EF;
+    // `vmlaq_f32(0.5, x, LOG2EF)`: clang's arm_neon.h defines vmlaq as the
+    // C expression `a + b * c`, which -ffp-contract=on fuses into FMLA
+    // (verified in the arm64 binary).
+    let fx = fma(x, C_LOG2EF, 0.5);
     let tmp = cvt_trunc(fx) as f32;
     let fx = if tmp > fx { tmp - 1.0 } else { tmp };
     x = fma(fx, -C_EXP_C1, x);
@@ -210,6 +212,24 @@ pub fn quantize_slice(x: &[f32], scale: f32) -> Vec<i8> {
     x.iter().map(|&v| quantize(v, scale)).collect()
 }
 
+/// Exact int8 dot product (any summation order gives the same int32).
+#[inline]
+fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    const L: usize = 32;
+    let mut acc = [0i32; L];
+    let n = a.len() / L * L;
+    for (ca, cb) in a[..n].chunks_exact(L).zip(b[..n].chunks_exact(L)) {
+        for l in 0..L {
+            acc[l] += ca[l] as i16 as i32 * cb[l] as i16 as i32;
+        }
+    }
+    let mut s: i32 = acc.iter().sum();
+    for t in n..a.len() {
+        s += a[t] as i32 * b[t] as i32;
+    }
+    s
+}
+
 /// Integer GEMM `A[m x k] * B^T` where `b` holds `n` rows of `k` int8
 /// values (ruy column-major RHS), dequantized as in `Multiply8Rui`.
 pub fn gemm_i8(a: &[i8], m: usize, k: usize, b: &[i8], n: usize, unquant: f32, bias: Option<&[f32]>) -> Vec<f32> {
@@ -218,11 +238,8 @@ pub fn gemm_i8(a: &[i8], m: usize, k: usize, b: &[i8], n: usize, unquant: f32, b
         let ar = &a[i * k..(i + 1) * k];
         let orow = &mut out[i * n..(i + 1) * n];
         for j in 0..n {
-            let br = &b[j * k..(j + 1) * k];
-            let mut acc: i32 = 0;
-            for t in 0..k {
-                acc += ar[t] as i32 * br[t] as i32;
-            }
+            let acc = dot_i8(ar, &b[j * k..(j + 1) * k]);
+            // vmulq_f32(vcvtq_f32_s32(acc), multiplier) [+ vaddq_f32 bias]
             let v = acc as f32 * unquant;
             orow[j] = match bias {
                 Some(bs) => v + bs[j],
@@ -233,17 +250,37 @@ pub fn gemm_i8(a: &[i8], m: usize, k: usize, b: &[i8], n: usize, unquant: f32, b
     out
 }
 
-/// Float GEMM as ruy's arm64 kernel computes it: for every output a
-/// single accumulator updated with FMA over the depth, in order.
+/// Float GEMM as ruy's generic arm64 kernel (`KernelFloatNeon`, used for
+/// `Tuning::kGeneric`) computes it, including its accumulation order:
+/// every output is one FMA chain over the depth, sequential except that,
+/// when depth >= 8, outputs outside the first 4x4 quadrant of each 8x8
+/// kernel tile receive depth level `w2-4` after levels `w2-3..w2-1`
+/// (`w2 = depth & !3`), an artefact of the streaming loop's exit.
+/// (The A55-ish and X1 tunings of ruy order the depth differently, so the
+/// base app's results depend on the CPU core; generic is reproduced here.)
 /// `a(i, t)` and `b(t, j)` are accessors; returns `m x n` row-major,
 /// multiplied by `alpha` afterwards when `alpha != 1` (GemmRuy, beta = 0).
 pub fn sgemm_fma(m: usize, n: usize, k: usize, a: impl Fn(usize, usize) -> f32, b: impl Fn(usize, usize) -> f32, alpha: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
+    let w2 = k & !3;
     for i in 0..m {
         for j in 0..n {
             let mut acc = 0.0f32;
-            for t in 0..k {
-                acc = fma(a(i, t), b(t, j), acc);
+            let quadrant0 = i % 8 < 4 && j % 8 < 4;
+            if k < 8 || quadrant0 {
+                for t in 0..k {
+                    acc = fma(a(i, t), b(t, j), acc);
+                }
+            } else {
+                for t in 0..w2 - 4 {
+                    acc = fma(a(i, t), b(t, j), acc);
+                }
+                for t in [w2 - 3, w2 - 2, w2 - 1, w2 - 4] {
+                    acc = fma(a(i, t), b(t, j), acc);
+                }
+                for t in w2..k {
+                    acc = fma(a(i, t), b(t, j), acc);
+                }
             }
             out[i * n + j] = if alpha != 1.0 { alpha * acc } else { acc };
         }

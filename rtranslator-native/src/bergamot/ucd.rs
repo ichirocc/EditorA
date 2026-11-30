@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Unicode property tables generated from PCRE2 10.39 (the version
 //! bundled with the base's ssplit-cpp), so `\p{..}` matches identically.
 

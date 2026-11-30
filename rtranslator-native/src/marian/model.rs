@@ -6,6 +6,33 @@ use super::math::{self, vectorized};
 use super::yaml::Yaml;
 use std::collections::HashMap;
 
+/// Debug aid: with MARIAN_DUMP set, prints checksums of intermediate
+/// tensors in the same format as the instrumented C++ reference.
+static DUMP_FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+
+fn dump_file() -> &'static Option<std::sync::Mutex<std::fs::File>> {
+    DUMP_FILE.get_or_init(|| std::env::var("MARIAN_DUMP").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new))
+}
+
+pub(crate) fn dump_enabled() -> bool {
+    dump_file().is_some()
+}
+
+pub(crate) fn dump(label: &str, v: &[f32]) {
+    use std::io::Write;
+    if let Some(f) = dump_file() {
+        let mut h: u64 = 1469598103934665603;
+        for x in v {
+            h = (h ^ x.to_bits() as u64).wrapping_mul(1099511628211);
+        }
+        let mut line = format!("{label} n={} h={h:016x}", v.len());
+        for x in v.iter().take(6) {
+            line += &format!(" {:08x}", x.to_bits());
+        }
+        let _ = writeln!(f.lock().unwrap(), "{line}");
+    }
+}
+
 const TYPE_FLOAT32: u64 = 0x404;
 const TYPE_INTGEMM8: u64 = 0x4101;
 const MASK_FACTOR: f32 = -99999999.0; // max(lowest/2, -99999999.f)
@@ -25,7 +52,7 @@ fn err<T>(m: impl Into<String>) -> Result<T, ModelError> {
 
 /// One tensor from the binary file, after the loader's conversions.
 enum Item {
-    Float { shape: Vec<usize>, data: Vec<f32> },
+    Float { #[allow(dead_code)] shape: Vec<usize>, data: Vec<f32> },
     /// int8 weights as stored (ruy column-major: `n` rows of `k`), plus the
     /// quantization multiplier stored after the data.
     Int8 { shape: Vec<usize>, data: Vec<i8>, quant_mult: f32 },
@@ -443,11 +470,14 @@ impl Model {
         let q = p.wq.apply(q_in, b * tq);
         let scale = 1.0f32 / (dh as f32).sqrt();
         let mut joined = vec![0.0f32; b * tq * d];
+        let dumping = dump_enabled();
+        let (mut all_z, mut all_w, mut all_o) = (Vec::new(), Vec::new(), Vec::new());
         for bi in 0..b {
             for hi in 0..h {
                 let qa = |i: usize, t: usize| q[(bi * tq + i) * d + hi * dh + t];
                 let kb = |t: usize, j: usize| k[(bi * tk + j) * d + hi * dh + t];
                 let mut z = math::sgemm_fma(tq, tk, dh, qa, kb, scale);
+                if dumping { all_z.extend_from_slice(&z); }
                 for i in 0..tq {
                     let row = &mut z[i * tk..(i + 1) * tk];
                     for j in 0..tk {
@@ -455,9 +485,11 @@ impl Model {
                     }
                     math::softmax_row(row);
                 }
+                if dumping { all_w.extend_from_slice(&z); }
                 let wa = |i: usize, j: usize| z[i * tk + j];
                 let vb = |j: usize, t: usize| v[(bi * tk + j) * d + hi * dh + t];
                 let o = math::sgemm_fma(tq, dh, tk, wa, vb, 1.0);
+                if dumping { all_o.extend_from_slice(&o); }
                 for i in 0..tq {
                     for t in 0..dh {
                         joined[(bi * tq + i) * d + hi * dh + t] = o[i * dh + t];
@@ -465,7 +497,17 @@ impl Model {
                 }
             }
         }
-        p.wo.apply(&joined, b * tq)
+        if dumping {
+            dump("bdot_qk", &all_z);
+            dump("softmax", &all_w);
+        }
+        if dumping {
+            dump("bdot_wv", &all_o);
+        }
+        dump("attn_joined", &joined);
+        let o = p.wo.apply(&joined, b * tq);
+        dump("Wo", &o);
+        o
     }
 
     /// `LayerAttention` with postprocess "dan": LN(attn(x) + x).
@@ -475,7 +517,10 @@ impl Model {
         for (a, &r) in o.iter_mut().zip(x) {
             *a += r;
         }
-        Self::ln_rows(&o, b * tq, self.dim, &p.ln_scale, &p.ln_bias)
+        dump("attn_residual", &o);
+        let r = Self::ln_rows(&o, b * tq, self.dim, &p.ln_scale, &p.ln_bias);
+        dump("attn_ln", &r);
+        r
     }
 
     fn layer_ffn(&self, p: &FfnParams, x: &[f32], rows: usize) -> Vec<f32> {
@@ -483,6 +528,7 @@ impl Model {
         let last = p.layers.len() - 1;
         for (i, lin) in p.layers.iter().enumerate() {
             h = lin.apply(&h, rows);
+            dump("ffn_affine", &h);
             if i < last && self.ffn_relu {
                 let vec = vectorized(&[lin.n]);
                 for v in h.iter_mut() {
@@ -493,7 +539,10 @@ impl Model {
         for (a, &r) in h.iter_mut().zip(x) {
             *a += r;
         }
-        Self::ln_rows(&h, rows, self.dim, &p.ln_scale, &p.ln_bias)
+        dump("ffn_residual", &h);
+        let r = Self::ln_rows(&h, rows, self.dim, &p.ln_scale, &p.ln_bias);
+        dump("ffn_ln", &r);
+        r
     }
 
     /// Encodes a padded batch. `tokens[i]` are the source ids of sentence i
@@ -515,9 +564,12 @@ impl Model {
                 mask[bi * w + t] = (1.0 - m) * MASK_FACTOR;
             }
         }
+        dump("enc_emb", &x);
         for layer in &self.encoder {
             let k = layer.attn.wk.apply(&x, b * w);
+            dump("Wk", &k);
             let v = layer.attn.wv.apply(&x, b * w);
+            dump("Wv", &v);
             x = self.layer_attention(&layer.attn, &x, b, w, &k, &v, w, &mask);
             x = self.layer_ffn(&layer.ffn, &x, b * w);
         }
@@ -575,6 +627,7 @@ impl Model {
                         *a += r;
                     }
                     x = Self::ln_rows(&out, b, d, &p.ln_scale, &p.ln_bias);
+                    dump("ssru_ln", &x);
                 }
                 (DecoderAutoreg::SelfAttention(p), LayerState::Self_ { history }) => {
                     let t = pos + 1;
@@ -591,11 +644,17 @@ impl Model {
                 }
                 _ => unreachable!(),
             }
-            // cross-attention; K/V depend only on the encoder rows
+            // cross-attention; Marian caches K/V and recomputes them only
+            // when the number of elements changes (i.e. after purging).
             let p = &layer.context;
-            let k = p.wk.apply(&ctx, b * w);
-            let v = p.wv.apply(&ctx, b * w);
-            x = self.layer_attention(p, &x, b, 1, &k, &v, w, &emask);
+            let recompute = !matches!(&state.context_kv[li], Some((rows_cached, _, _)) if *rows_cached == b);
+            if recompute {
+                let k = p.wk.apply(&ctx, b * w);
+                let v = p.wv.apply(&ctx, b * w);
+                state.context_kv[li] = Some((b, k, v));
+            }
+            let (_, k, v) = state.context_kv[li].as_ref().unwrap();
+            x = self.layer_attention(p, &x, b, 1, k, v, w, &emask);
             x = self.layer_ffn(&layer.ffn, &x, b);
         }
         let mut logits = out.apply(&x, b);
@@ -647,8 +706,7 @@ enum LayerState {
 
 pub struct DecoderState {
     layers: Vec<LayerState>,
-    #[allow(dead_code)]
-    context_kv: Vec<Option<()>>,
+    context_kv: Vec<Option<(usize, Vec<f32>, Vec<f32>)>>,
 }
 
 impl DecoderState {
