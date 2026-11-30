@@ -7,6 +7,7 @@
 pub mod cache_container;
 pub mod proto;
 pub mod sentencepiece;
+pub mod fasttext;
 
 #[cfg(feature = "jni")]
 pub mod jni_api;

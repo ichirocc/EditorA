@@ -6,12 +6,13 @@
 //! `RuntimeException` instead of aborting the process.
 
 use jni::objects::{JByteBuffer, JClass, JIntArray, JObject, JObjectArray, JString};
-use jni::sys::{jboolean, jdouble, jint, jlong, jobject, jobjectArray, jstring, JNI_FALSE};
+use jni::sys::{jboolean, jdouble, jint, jlong, jobject, jobjectArray, jstring};
 use jni::JNIEnv;
 use std::ffi::CStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::cache_container::CacheContainer;
+use crate::fasttext::FastText;
 use crate::sentencepiece::SentencePieceProcessor;
 
 fn throw(env: &mut JNIEnv, msg: &str) {
@@ -310,7 +311,69 @@ pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural
     })
 }
 
-#[allow(dead_code)]
-fn _unused(_: JClass, _: jboolean, _: jdouble) {
-    let _ = JNI_FALSE;
+// ---------------------------------------------------------------------------
+// LanguageDetector (fastText)
+// ---------------------------------------------------------------------------
+
+/// `new fasttext::FastText()`: an empty object until `loadModel`.
+type FtHandle = Option<FastText>;
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_LanguageDetector_initFastText(
+    mut env: JNIEnv,
+    _this: JObject,
+) -> jlong {
+    guard(&mut env, |_| Ok(Box::into_raw(Box::new(FtHandle::None)) as jlong))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_LanguageDetector_loadModel(
+    mut env: JNIEnv,
+    _this: JObject,
+    ptr: jlong,
+    path: JString,
+) {
+    guard(&mut env, |env| {
+        let h = unsafe { handle::<FtHandle>(ptr)? };
+        let path = mutf8_to_string(&jstring_bytes(env, &path)?);
+        // The C++ version threw std::invalid_argument (aborting the app);
+        // we raise a Java exception with the same message instead.
+        *h = Some(FastText::load(&path).map_err(|e| format!("{path} {e}"))?);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_LanguageDetector_predictLanguage(
+    mut env: JNIEnv,
+    _this: JObject,
+    ptr: jlong,
+    text: JString,
+    confidence_threshold: jdouble,
+) -> jstring {
+    guard(&mut env, |env| {
+        let h = unsafe { handle::<FtHandle>(ptr)? };
+        let ft = h.as_ref().ok_or("fastText model is not loaded")?;
+        let bytes = jstring_bytes(env, &text)?;
+        let preds = ft.predict_line(&bytes, 1, confidence_threshold as f32)?;
+        let label = match preds.first() {
+            Some((_score, label)) => label.strip_prefix("__label__").unwrap_or(label).to_string(),
+            None => "und".to_string(),
+        };
+        new_jstring(env, label.as_bytes())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_nie_translator_rtranslator_voice_1translation_neural_1networks_translation_LanguageDetector_release(
+    mut env: JNIEnv,
+    _this: JObject,
+    ptr: jlong,
+) {
+    guard(&mut env, |_| {
+        if ptr != 0 {
+            drop(unsafe { Box::from_raw(ptr as *mut FtHandle) });
+        }
+        Ok(())
+    })
 }

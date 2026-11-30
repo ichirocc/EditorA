@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 jni = ["dep:jni"]
+# Force (or disable) FMA contraction to emulate a given C++ build on any host.
+fp-contract = []
+no-fp-contract = []
 
 [dependencies]
 jni = { version = "0.21", optional = true }
