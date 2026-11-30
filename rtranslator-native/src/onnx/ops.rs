@@ -673,13 +673,22 @@ fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32) -> R {
         let o = &mut out[bi * m * n..(bi + 1) * m * n];
         for i in 0..m {
             for j in 0..n {
-                let mut acc = 0.0f32;
-                for t in 0..k {
-                    let av = if ta { xa[t * m + i] } else { xa[i * k + t] };
-                    let bv = if tb { yb[j * k + t] } else { yb[t * n + j] };
-                    acc += av * bv;
+                // MLAS SGEMM (NEON): fma chain within K blocks of 256,
+                // block results added to C; alpha applied per block.
+                let mut c = 0.0f32;
+                let mut k0 = 0;
+                while k0 < k {
+                    let mut acc = 0.0f32;
+                    for t in k0..(k0 + 256).min(k) {
+                        let av = if ta { xa[t * m + i] } else { xa[i * k + t] };
+                        let bv = if tb { yb[j * k + t] } else { yb[t * n + j] };
+                        acc = av.mul_add(bv, acc);
+                    }
+                    let blk = if alpha == 1.0 { acc } else { acc * alpha };
+                    c = if k0 == 0 { blk } else { c + blk };
+                    k0 += 256;
                 }
-                o[i * n + j] = acc * alpha;
+                o[i * n + j] = c;
             }
         }
     }

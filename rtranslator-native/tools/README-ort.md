@@ -40,3 +40,7 @@ MlasComputeSoftmax: max; exp via MLAS polynomial (constant table at file offset 
 poly 0x3ab4a000,0x3c092f6e,0x3d2aadad,0x3e2aaa28,0x3efffffb,1,1; clamp -88.3762589);
 sum: 4x(4-lane) accumulators for >=16, 4-lane loop, reduce (l0+l1)+(l2+l3), scalar tail;
 output *= 1/sum. Bit-exact on 1200 random rows and all NLLB encoder Softmax nodes.
+
+## MatMul / FusedMatMul (solved)
+MLAS SGEMM NEON: per output, fma chain over k within K-blocks of 256 (MLAS_SGEMM_STRIDEK),
+alpha applied to each block, blocks added to C. NLLB encoder (fp32 nodes): 635/635 bit-exact.
