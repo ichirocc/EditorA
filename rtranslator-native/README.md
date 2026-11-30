@@ -92,8 +92,10 @@ cd RTranslator && git apply /path/to/rtranslator-use-rust-native.patch
 * Not yet run on a physical device (the arm64 code path was validated
   under qemu against the C++ arm64 build; on a phone, `expf`/`sinf`/
   `cosf` come from bionic, as they do for the base app).
-* Speed: the int8 GEMM is portable auto-vectorised Rust (~25 GMAC/s on
-  an x86 core); a hand-written NEON `sdot` kernel would bring it close to
-  ruy. Integer results are exact, so this cannot change the output.
+* Speed: on arm64 the int8 dot product uses `SDOT` when the CPU has the
+  dot-product extension (detected at run time) and a NEON
+  `SMULL`/`SADALP` kernel otherwise; outputs are identical on both paths
+  (300/300 sentences, checked under qemu as Cortex-A53 and as a dotprod
+  CPU). Real-device timing is still to be measured.
 * Bergamot options RTranslator does not use are rejected explicitly:
   beam size > 1, float32 (non-intgemm) models, HTML mode, quality scores.

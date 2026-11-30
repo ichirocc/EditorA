@@ -215,6 +215,19 @@ pub fn quantize_slice(x: &[f32], scale: f32) -> Vec<i8> {
 /// Exact int8 dot product (any summation order gives the same int32).
 #[inline]
 fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { dot_i8_sdot(a, b) };
+        }
+        return unsafe { dot_i8_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    dot_i8_portable(a, b)
+}
+
+#[inline]
+fn dot_i8_portable(a: &[i8], b: &[i8]) -> i32 {
     const L: usize = 32;
     let mut acc = [0i32; L];
     let n = a.len() / L * L;
@@ -228,6 +241,69 @@ fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         s += a[t] as i32 * b[t] as i32;
     }
     s
+}
+
+/// Baseline ARMv8 NEON: widening multiply + pairwise accumulate.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let n = a.len() / 16 * 16;
+    let (mut acc0, mut acc1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+    let mut i = 0;
+    while i < n {
+        let va = vld1q_s8(a.as_ptr().add(i));
+        let vb = vld1q_s8(b.as_ptr().add(i));
+        acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(va), vget_low_s8(vb)));
+        acc1 = vpadalq_s16(acc1, vmull_high_s8(va, vb));
+        i += 16;
+    }
+    let mut s = vaddvq_s32(vaddq_s32(acc0, acc1));
+    for t in n..a.len() {
+        s += a[t] as i32 * b[t] as i32;
+    }
+    s
+}
+
+/// ARMv8.2 dot-product extension (most phones since 2018).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_i8_sdot(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let n = a.len() / 32 * 32;
+    let (mut acc0, mut acc1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+    let mut i = 0;
+    while i < n {
+        let (a0, b0) = (vld1q_s8(a.as_ptr().add(i)), vld1q_s8(b.as_ptr().add(i)));
+        let (a1, b1) = (vld1q_s8(a.as_ptr().add(i + 16)), vld1q_s8(b.as_ptr().add(i + 16)));
+        // SDOT (vdotq_s32 is not yet stable in Rust)
+        std::arch::asm!(
+            "sdot {c0:v}.4s, {a0:v}.16b, {b0:v}.16b",
+            "sdot {c1:v}.4s, {a1:v}.16b, {b1:v}.16b",
+            c0 = inout(vreg) acc0, c1 = inout(vreg) acc1,
+            a0 = in(vreg) a0, b0 = in(vreg) b0, a1 = in(vreg) a1, b1 = in(vreg) b1,
+            options(pure, nomem, nostack),
+        );
+        i += 32;
+    }
+    let mut s = vaddvq_s32(vaddq_s32(acc0, acc1));
+    for t in n..a.len() {
+        s += a[t] as i32 * b[t] as i32;
+    }
+    s
+}
+
+#[cfg(test)]
+mod dot_tests {
+    #[test]
+    fn dot_paths_agree() {
+        let a: Vec<i8> = (0..1037).map(|i| ((i * 37) % 256) as u8 as i8).collect();
+        let b: Vec<i8> = (0..1037).map(|i| ((i * 91 + 7) % 256) as u8 as i8).collect();
+        let r = super::dot_i8_portable(&a, &b);
+        assert_eq!(super::dot_i8(&a, &b), r);
+        let naive: i32 = a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum();
+        assert_eq!(r, naive);
+    }
 }
 
 /// Integer GEMM `A[m x k] * B^T` where `b` holds `n` rows of `k` int8
