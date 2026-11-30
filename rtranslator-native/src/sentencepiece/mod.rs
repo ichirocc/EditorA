@@ -90,6 +90,8 @@ struct TrainerSpec {
     byte_fallback: bool,
     treat_whitespace_as_suffix: bool,
     unk_surface: Option<Vec<u8>>,
+    unk_piece: Option<Vec<u8>>,
+    eos_piece: Option<Vec<u8>>,
 }
 
 pub struct SentencePieceProcessor {
@@ -111,6 +113,8 @@ pub struct SentencePieceProcessor {
     min_score: f32,
     max_score: f32,
     byte_ids: [i32; 256],
+    unk_piece: Vec<u8>,
+    eos_piece: Vec<u8>,
 }
 
 fn parse_normalizer_spec(buf: &[u8]) -> Result<NormalizerSpec, Error> {
@@ -130,7 +134,7 @@ fn parse_normalizer_spec(buf: &[u8]) -> Result<NormalizerSpec, Error> {
 }
 
 fn parse_trainer_spec(buf: &[u8]) -> Result<TrainerSpec, Error> {
-    let mut t = TrainerSpec { model_type: ModelType::Unigram, byte_fallback: false, treat_whitespace_as_suffix: false, unk_surface: None };
+    let mut t = TrainerSpec { model_type: ModelType::Unigram, byte_fallback: false, treat_whitespace_as_suffix: false, unk_surface: None, unk_piece: None, eos_piece: None };
     for f in Reader::new(buf) {
         let (n, v) = f?;
         match n {
@@ -146,6 +150,8 @@ fn parse_trainer_spec(buf: &[u8]) -> Result<TrainerSpec, Error> {
             24 => t.treat_whitespace_as_suffix = v.as_bool(),
             35 => t.byte_fallback = v.as_bool(),
             44 => t.unk_surface = Some(v.as_bytes().to_vec()),
+            45 => t.unk_piece = Some(v.as_bytes().to_vec()).filter(|p| !p.is_empty()),
+            47 => t.eos_piece = Some(v.as_bytes().to_vec()).filter(|p| !p.is_empty()),
             _ => {}
         }
     }
@@ -329,7 +335,9 @@ impl SentencePieceProcessor {
             unk_id,
             model_type: trainer.model_type,
             byte_fallback: trainer.byte_fallback,
-            unk_surface: trainer.unk_surface.unwrap_or_else(|| DEFAULT_UNKNOWN_SYMBOL.to_vec()),
+            unk_surface: trainer.unk_surface.clone().unwrap_or_else(|| DEFAULT_UNKNOWN_SYMBOL.to_vec()),
+            unk_piece: trainer.unk_piece.clone().unwrap_or_else(|| b"<unk>".to_vec()),
+            eos_piece: trainer.eos_piece.clone().unwrap_or_else(|| b"</s>".to_vec()),
             norm_spec,
             normalizer,
             denormalizer,
@@ -407,6 +415,65 @@ impl SentencePieceProcessor {
             is_prev_unk = is_unk;
         }
         ids
+    }
+
+    /// `SentencePieceProcessor::eos_id()`: id of `</s>` if it is a control
+    /// symbol, else -1.
+    pub fn eos_id(&self) -> i32 {
+        let id = self.piece_to_id(self.eos_piece.as_slice());
+        if self.kind(id) == Some(PieceType::Control) {
+            id
+        } else {
+            -1
+        }
+    }
+
+    /// `SentencePieceProcessor::unk_id()`.
+    pub fn unk_id(&self) -> i32 {
+        let id = self.piece_to_id(self.unk_piece.as_slice());
+        if self.kind(id) == Some(PieceType::Unknown) {
+            id
+        } else {
+            -1
+        }
+    }
+
+    /// Encodes and returns `(id, begin, end)` for every piece, with byte
+    /// offsets into `input` as filled in by `PopulateSentencePieceText`.
+    pub fn encode_with_offsets(&self, input: &[u8]) -> Vec<(i32, usize, usize)> {
+        let (normalized, n2o) = self.normalizer.normalize(input);
+        let result = self.model_encode(&normalized);
+        let mut out: Vec<(i32, usize, usize)> = Vec::with_capacity(result.len());
+        let mut consumed = 0usize;
+        let mut is_prev_unk = false;
+        for &(_start, len, id) in &result {
+            let kind = self.kind(id);
+            let is_unk = kind == Some(PieceType::Unknown);
+            if kind == Some(PieceType::Control) {
+                let p = n2o[consumed];
+                out.push((id, p, p));
+            } else {
+                let orig_begin = n2o[consumed];
+                let orig_end = n2o[consumed + len];
+                if is_unk && self.byte_fallback {
+                    let bytes = &normalized[consumed..consumed + len];
+                    for (i, &b) in bytes.iter().enumerate() {
+                        if i + 1 == bytes.len() {
+                            out.push((self.byte_ids[b as usize], orig_begin, orig_end));
+                        } else {
+                            out.push((self.byte_ids[b as usize], orig_begin, orig_begin));
+                        }
+                    }
+                } else if is_prev_unk && is_unk {
+                    out.last_mut().unwrap().2 = orig_end;
+                } else {
+                    out.push((id, orig_begin, orig_end));
+                }
+                consumed += len;
+            }
+            is_prev_unk = is_unk;
+        }
+        out
     }
 
     /// Encodes and returns the pieces (`EncodeAsPieces`).
