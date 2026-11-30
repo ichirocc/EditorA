@@ -97,10 +97,10 @@ fn string_array<'l>(env: &mut JNIEnv<'l>, v: &[String]) -> Result<JObjectArray<'
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ai_onnxruntime_OrtSession_nativeLoad(mut env: JNIEnv, _c: JClass, path: JString) -> jlong {
+pub extern "system" fn Java_ai_onnxruntime_OrtSession_nativeLoad(mut env: JNIEnv, _c: JClass, path: JString, opt_level: jni::sys::jint) -> jlong {
     guard(&mut env, 0, |env| {
         let p: String = env.get_string(&path).map_err(|e| e.to_string())?.into();
-        let s = Session::load(&p)?;
+        let s = Session::load_with_level(&p, opt_level)?;
         Ok(Box::into_raw(Box::new(s)) as jlong)
     })
 }

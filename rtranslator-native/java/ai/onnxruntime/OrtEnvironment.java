@@ -16,11 +16,11 @@ public final class OrtEnvironment implements AutoCloseable {
     public static OrtEnvironment getEnvironment(OrtLoggingLevel level, String name) { return INSTANCE; }
 
     public OrtSession createSession(String modelPath) throws OrtException {
-        return new OrtSession(modelPath);
+        return new OrtSession(modelPath, 99);
     }
 
     public OrtSession createSession(String modelPath, OrtSession.SessionOptions options) throws OrtException {
-        return new OrtSession(modelPath);
+        return new OrtSession(modelPath, options == null ? 99 : options.optLevel);
     }
 
     @Override public void close() {}

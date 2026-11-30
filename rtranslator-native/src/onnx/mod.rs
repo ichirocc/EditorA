@@ -7,6 +7,7 @@ pub mod ops;
 pub mod ops2;
 pub mod par;
 pub mod contrib;
+pub mod fuse;
 pub mod quant;
 pub mod signal;
 pub mod tensor;
@@ -22,6 +23,17 @@ pub struct Session {
 impl Session {
     pub fn load(path: &str) -> Result<Session, String> {
         Ok(Session { model: Model::load(path)? })
+    }
+
+    /// Loads a model and applies the graph rewrites onnxruntime performs at
+    /// the given optimisation level (0 = NO_OPT, 1 = BASIC, 2 = EXTENDED,
+    /// 99 = ALL). Only the arithmetic-changing EXTENDED fusions are needed.
+    pub fn load_with_level(path: &str, level: i32) -> Result<Session, String> {
+        let mut model = Model::load(path)?;
+        if level >= 2 {
+            fuse::extended(&mut model.graph);
+        }
+        Ok(Session { model })
     }
 
     pub fn input_names(&self) -> &[String] {

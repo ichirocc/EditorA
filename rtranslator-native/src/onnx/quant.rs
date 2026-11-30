@@ -324,6 +324,28 @@ pub fn matmul_nbits(node: &super::model::Node, ins: &[Option<&Tensor>]) -> R {
                         }
                         acc = ((dot * 16) as f32).mul_add((sb / 16.0) * sa[b], acc);
                     }
+                } else if j >= n - n % 4 {
+                    // Column remainder (N mod 4): usdot into 4 lanes (lane l gets
+                    // k = 16c+4l..16c+4l+3), per block lane-wise fma, then
+                    // faddp twice: (l0+l1)+(l2+l3).
+                    let mut lanes = [0.0f32; 4];
+                    for b in 0..nb {
+                        let scl = scales[j * nb + b] * sa[b];
+                        let mut d = [0i32; 4];
+                        for t in b * bl..(b + 1) * bl {
+                            d[(t % 16) / 4] += q[t] * wc[t] as i32;
+                        }
+                        for l in 0..4 {
+                            lanes[l] = (d[l] as f32).mul_add(scl, lanes[l]);
+                        }
+                    }
+                    acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+                    let mut corr = 0.0f32;
+                    for b in 0..nb {
+                        let bz = -((zp_of(j, b) as f32) * scales[j * nb + b]);
+                        corr = at[b].mul_add(bz, corr);
+                    }
+                    acc += corr;
                 } else {
                     for b in 0..nb {
                         let sb = scales[j * nb + b];

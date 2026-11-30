@@ -115,6 +115,31 @@ fn packed_or_scalar<'a>(v: crate::proto::Value<'a>, out: &mut Vec<u64>) -> Resul
     Ok(())
 }
 
+thread_local! {
+    /// Directory of the model being loaded (for external tensor data).
+    static MODEL_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads `length` bytes at `offset` of `location` (relative to the model's directory).
+fn read_external(location: &str, offset: u64, length: Option<u64>) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if location.contains("..") || location.starts_with('/') {
+        return Err(format!("external data location {location:?} is not allowed"));
+    }
+    let dir = MODEL_DIR.with(|d| d.borrow().clone()).ok_or("external tensor data needs Model::load(path)")?;
+    let path = dir.join(location);
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let total = f.metadata().map_err(|e| e.to_string())?.len();
+    let len = length.unwrap_or(total.saturating_sub(offset));
+    if offset.checked_add(len).map_or(true, |end| end > total) {
+        return Err(format!("{}: external data range out of bounds", path.display()));
+    }
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
 pub fn parse_tensor(buf: &[u8]) -> Result<Tensor, String> {
     let mut dims: Vec<u64> = Vec::new();
     let mut dt = 0i32;
@@ -124,6 +149,7 @@ pub fn parse_tensor(buf: &[u8]) -> Result<Tensor, String> {
     let mut i64s: Vec<u64> = Vec::new();
     let mut strings: Vec<Vec<u8>> = Vec::new();
     let mut external = false;
+    let mut ext: Vec<(String, String)> = Vec::new();
     for f in Reader::new(buf) {
         let (n, v) = f.map_err(|e| e.to_string())?;
         match n {
@@ -137,12 +163,30 @@ pub fn parse_tensor(buf: &[u8]) -> Result<Tensor, String> {
             6 => strings.push(v.as_bytes().to_vec()),
             7 => packed_or_scalar(v, &mut i64s).map_err(|e| e.to_string())?,
             9 => raw = Some(v.as_bytes()),
+            13 => {
+                let (mut key, mut val) = (String::new(), String::new());
+                for e in Reader::new(v.as_bytes()) {
+                    let (k, x) = e.map_err(|e| e.to_string())?;
+                    match k {
+                        1 => key = s(x.as_bytes()),
+                        2 => val = s(x.as_bytes()),
+                        _ => {}
+                    }
+                }
+                ext.push((key, val));
+            }
             14 => external = v.as_i32() == 1,
             _ => {}
         }
     }
+    let ext_buf;
     if external {
-        return Err("external tensor data is not supported".into());
+        let get = |k: &str| ext.iter().find(|(a, _)| a == k).map(|(_, b)| b.clone());
+        let loc = get("location").ok_or("external tensor without location")?;
+        let off = get("offset").map(|v| v.parse::<u64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(0);
+        let len = get("length").map(|v| v.parse::<u64>()).transpose().map_err(|e| e.to_string())?;
+        ext_buf = read_external(&loc, off, len)?;
+        raw = Some(&ext_buf);
     }
     let shape: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
     let n: usize = shape.iter().product();
@@ -303,7 +347,11 @@ pub fn parse_graph(buf: &[u8]) -> Result<Graph, String> {
 impl Model {
     pub fn load(path: &str) -> Result<Model, String> {
         let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        Self::from_bytes(&b)
+        let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        MODEL_DIR.with(|d| *d.borrow_mut() = Some(dir));
+        let r = Self::from_bytes(&b);
+        MODEL_DIR.with(|d| *d.borrow_mut() = None);
+        r
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Model, String> {

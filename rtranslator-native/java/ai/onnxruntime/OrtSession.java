@@ -17,8 +17,8 @@ public class OrtSession implements AutoCloseable {
     private final List<String> inputNames;
     private final List<String> outputNames;
 
-    OrtSession(String path) throws OrtException {
-        handle = nativeLoad(path);
+    OrtSession(String path, int optLevel) throws OrtException {
+        handle = nativeLoad(path, optLevel);
         inputNames = java.util.Arrays.asList(nativeNames(handle, false));
         outputNames = java.util.Arrays.asList(nativeNames(handle, true));
     }
@@ -80,18 +80,23 @@ public class OrtSession implements AutoCloseable {
         }
     }
 
-    private static native long nativeLoad(String path) throws OrtException;
+    private static native long nativeLoad(String path, int optLevel) throws OrtException;
     private static native void nativeClose(long handle);
     private static native String[] nativeNames(long handle, boolean outputs);
     private static native Object[] nativeRun(long handle, String[] names, int[] types, long[][] shapes, Object[] datas, String[] outNames) throws OrtException;
 
-    /** Session options: accepted for API compatibility (no effect on results). */
+    /** Session options: the optimisation level selects the graph rewrites; the rest is accepted for API compatibility. */
     public static class SessionOptions implements AutoCloseable {
         public enum OptLevel { NO_OPT, BASIC_OPT, EXTENDED_OPT, ALL_OPT }
         public enum ExecutionMode { SEQUENTIAL, PARALLEL }
 
+        /** onnxruntime's default is ALL_OPT; the level decides which graph rewrites are reproduced. */
+        int optLevel = 99;
+
         public SessionOptions() {}
-        public void setOptimizationLevel(OptLevel level) {}
+        public void setOptimizationLevel(OptLevel level) {
+            optLevel = level == OptLevel.NO_OPT ? 0 : level == OptLevel.BASIC_OPT ? 1 : level == OptLevel.EXTENDED_OPT ? 2 : 99;
+        }
         public void setMemoryPatternOptimization(boolean v) {}
         public void setCPUArenaAllocator(boolean v) {}
         public void setIntraOpNumThreads(int n) {}

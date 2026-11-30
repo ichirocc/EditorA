@@ -31,7 +31,8 @@ fn read_dump(p: &str) -> Vec<(String, Tensor)> {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let sess = Session::load(&a[1]).unwrap();
+    let sess = match std::env::var("OPT_LEVEL").ok().and_then(|v| v.parse().ok()) { Some(l) => Session::load_with_level(&a[1], l).unwrap(), None => Session::load(&a[1]).unwrap() };
+    if std::env::var("SHOW_OPS").is_ok() { let mut c = std::collections::BTreeMap::new(); for n in &sess.model.graph.nodes { *c.entry(n.op_type.clone()).or_insert(0) += 1; } println!("ops: {c:?}"); }
     let dump = read_dump(&a[2]);
     let mut inputs = HashMap::new();
     let mut refs = HashMap::new();
@@ -75,6 +76,8 @@ fn main() {
                         let nd = x.iter().zip(y).filter(|(p, q)| p != q).count();
                         let first = x.iter().zip(y).position(|(p, q)| p != q).unwrap_or(0);
                         println!("  {name}: {nd}/{} differ; first @{first}: ours {:e} ref {:e}", x.len(), x[first], y[first]);
+                        let idx: Vec<usize> = x.iter().zip(y).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| i).take(12).collect();
+                        println!("    indices {idx:?}");
                     }
                 }
                 *inexact_by_op.entry(node.op_type.clone()).or_insert(0usize) += 1;

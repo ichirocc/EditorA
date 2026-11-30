@@ -382,6 +382,30 @@ fn skip_simplified_layer_norm(node: &Node, ins: &[Option<&Tensor>]) -> R {
     Ok(vec![Tensor::f32(a.shape.clone(), out), Tensor::f32(vec![0], vec![]), Tensor::f32(vec![0], vec![]), Tensor::f32(a.shape.clone(), sum)])
 }
 
+/// com.microsoft.FastGelu: t = v*fma(B*v, v, C) (C = sqrt(2/pi), B = 0.044715*C),
+/// MLAS tanh, y = (0.5*v)*(tanh+1); optional bias added to the input first.
+fn fast_gelu(ins: &[Option<&Tensor>]) -> R {
+    let a = get(ins, 0)?;
+    let x = a.as_f32()?;
+    let bias = ins.get(1).copied().flatten().map(|t| t.as_f32()).transpose()?;
+    let c = f32::from_bits(0x3f4c_422a); // sqrt(2/pi)
+    let b = f32::from_bits(0x3d12_2279); // 0.044715 * sqrt(2/pi)
+    let d = *a.shape.last().unwrap_or(&1);
+    let v: Vec<f32> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let v = match bias {
+                Some(bb) => e + bb[i % d],
+                None => e,
+            };
+            let t = mlas_tanh(v * (b * v).mul_add(v, c));
+            (0.5 * v) * (t + 1.0)
+        })
+        .collect();
+    Ok(vec![Tensor::f32(a.shape.clone(), v)])
+}
+
 /// Dispatch for the operators of this module (None = not handled here).
 pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
     let r = match (node.domain.as_str(), node.op_type.as_str()) {
@@ -402,6 +426,11 @@ pub fn run(node: &Node, ins: &[Option<&Tensor>]) -> Option<R> {
         ("" | "ai.onnx", "ReduceMean") => reduce_mean(node, ins),
         ("" | "ai.onnx", "SimplifiedLayerNormalization") => simplified_layer_norm(node, ins),
         ("com.microsoft", "SkipSimplifiedLayerNormalization") => skip_simplified_layer_norm(node, ins),
+        ("com.microsoft", "FastGelu") => fast_gelu(ins),
+        ("com.microsoft", "QuickGelu") => {
+            let al = node.attr_f("alpha", 1.702);
+            unary(ins, move |v| v * mlas_logistic(v * al))
+        }
         ("com.microsoft", "MatMulNBits") => super::quant::matmul_nbits(node, ins),
         _ => return None,
     };

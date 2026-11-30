@@ -124,3 +124,13 @@ Unlike NLLB/Whisper, the MADLAD and HY-MT graphs are changed by EXTENDED optimis
 MADLAD: Pow/ReduceMean/Sqrt/Div -> SimplifiedLayerNormalization, tanh-Gelu -> FastGelu,
 MatMul+Transpose -> FusedMatMul; HY-MT: Sigmoid*x -> QuickGelu, MatMul -> FusedMatMul,
 DequantizeLinear 1 -> 3. The interpreter must apply the same rewrites (TODO).
+
+## EXTENDED rewrites reproduced (src/onnx/fuse.rs) — MADLAD / HY-MT done
+`Session::load_with_level(path, level)` (the Java SessionOptions level is passed through) applies
+SimplifiedLayerNormFusion, FastGeluFusion, MatmulTransposeFusion and MatMulScaleFusion at level >= 2.
+New kernels: FastGelu (t = v*fma(B*v, v, C), MLAS tanh, (0.5v)(t+1); C=0x3f4c422a, B=0x3d122279),
+QuickGelu (v*logistic(alpha*v)); 8-bit MatMulNBits N mod 4 remainder columns (4-lane usdot partials,
+lane-wise fma per block, (l0+l1)+(l2+l3), + correction). External tensor data supported.
+Original model files + Rust rewrites vs arm64 ORT 1.31.1 EXTENDED (cortex-a710), end to end:
+MADLAD encoder, decoder, cache initializer, embed and HY-MT: all outputs bit-identical.
+NLLB / Whisper graphs are unchanged by the pass.
