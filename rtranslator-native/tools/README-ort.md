@@ -38,7 +38,7 @@ without SVE (most Snapdragon Android) use NEON kernels: generate references with
 ## Softmax (solved)
 MlasComputeSoftmax: max; exp via MLAS polynomial (constant table at file offset 0x13586f0:
 poly 0x3ab4a000,0x3c092f6e,0x3d2aadad,0x3e2aaa28,0x3efffffb,1,1; clamp -88.3762589);
-sum: 4x(4-lane) accumulators for >=16, 4-lane loop, reduce (l0+l1)+(l2+l3), scalar tail;
+sum: one 4-lane accumulator, reduce (l0+l1)+(l2+l3), scalar tail (verified up to N=1500);
 output *= 1/sum. Bit-exact on 1200 random rows and all NLLB encoder Softmax nodes.
 
 ## MatMul / FusedMatMul (solved)
@@ -67,3 +67,6 @@ graph outputs identical. Input specs in tools/specs/.
 - MatMul K-block: 256 when B is a constant (prepacked); otherwise MlasSgemmOperation's rule
   (StrideN=StrideK=128; N>=K: halve K while K/2>=K_dim; else double K while StrideN>16 && StrideN/2>=N).
 **Whisper_initializer (audio -> log-mel) end-to-end bit-exact (31/31).** NLLB still 100%.
+
+- MatMul with M == 1 and dynamic B: MLAS GEMV path, a single fma chain over all of K.
+**Whisper decoder (950/950) and cache initializer (87/87) end-to-end bit-exact.**

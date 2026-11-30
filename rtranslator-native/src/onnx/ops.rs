@@ -701,7 +701,8 @@ fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32, b_const: bool
     let ia = broadcast_index(&a.shape[..ar - 2], &batch);
     let ib = broadcast_index(&b.shape[..br - 2], &batch);
     let mut out = vec![0.0f32; ia.len() * m * n];
-    let skb = sgemm_stride_k(n, k, b_const);
+    // M == 1 with a dynamic B takes MLAS's GEMV path: one fma chain over K.
+    let skb = if m == 1 && !b_const { k.max(1) } else { sgemm_stride_k(n, k, b_const) };
     for (bi, (&pa, &pb)) in ia.iter().zip(&ib).enumerate() {
         let xa = &x[pa * m * k..(pa + 1) * m * k];
         let yb = &y[pb * k * n..(pb + 1) * k * n];
@@ -767,8 +768,8 @@ fn mlas_exp_sum(v: f32) -> f32 {
     p * normal
 }
 
-/// MlasComputeSoftmax (non-log) for one row: max, sum of exp with MLAS's
-/// 4x4-lane accumulation order, then multiply by the reciprocal sum.
+/// MlasComputeSoftmax (non-log) for one row: max, sum of exp in one 4-lane
+/// accumulator reduced (l0+l1)+(l2+l3), scalar tail, then * (1/sum).
 fn mlas_softmax_row(row: &mut [f32]) {
     let mut mx = f32::NEG_INFINITY;
     for &v in row.iter() { mx = mx.max(v); }
@@ -776,16 +777,6 @@ fn mlas_softmax_row(row: &mut [f32]) {
     let n = row.len();
     let mut i = 0;
     let mut acc = [0.0f32; 4];
-    if n >= 16 {
-        let mut a = [[0.0f32; 4]; 4];
-        while n - i >= 16 {
-            for (k, ak) in a.iter_mut().enumerate() {
-                for l in 0..4 { let e = mlas_exp_sum(row[i + 4 * k + l] + neg); row[i + 4 * k + l] = e; ak[l] += e; }
-            }
-            i += 16;
-        }
-        for l in 0..4 { acc[l] = (a[0][l] + a[1][l]) + (a[2][l] + a[3][l]); }
-    }
     while n - i >= 4 {
         for l in 0..4 { let e = mlas_exp_sum(row[i + l] + neg); row[i + l] = e; acc[l] += e; }
         i += 4;
