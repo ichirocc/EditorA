@@ -99,6 +99,9 @@ impl Database {
             return err("invalid page size");
         }
         let reserved = h[20] as usize;
+        if reserved + 480 > page_size {
+            return err("invalid reserved space"); // SQLite requires usable size >= 480
+        }
         let encoding = u32::from_be_bytes([h[56], h[57], h[58], h[59]]);
         if encoding != 1 && encoding != 0 {
             return err("only UTF-8 databases are supported");

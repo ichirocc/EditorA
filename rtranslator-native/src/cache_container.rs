@@ -12,8 +12,9 @@ pub struct CacheContainer {
     block: usize, // dim3 * dim4 * dim5
 }
 
-// The pointers refer to Java direct buffers; Java serialises access exactly
-// as it did for the C++ version.
+// The pointers refer to Java direct buffers. Like the C++ version, this is
+// not internally synchronized: RTranslator calls a container from one thread
+// at a time, and concurrent calls on the same handle would be a data race.
 unsafe impl Send for CacheContainer {}
 
 impl CacheContainer {

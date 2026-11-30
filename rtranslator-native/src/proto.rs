@@ -84,6 +84,10 @@ impl<'a> Reader<'a> {
             if shift >= 64 {
                 return Err(ProtoError::BadVarint);
             }
+            // the 10th byte may only contribute the top bit of a u64
+            if shift == 63 && b & 0x7e != 0 {
+                return Err(ProtoError::BadVarint);
+            }
             result |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
                 return Ok(result);
