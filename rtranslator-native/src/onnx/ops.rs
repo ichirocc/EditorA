@@ -53,9 +53,13 @@ pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Te
             "LayerNormalization" => layer_norm(node, ins, None),
             "MatMul" => matmul(ins, false, false, 1.0),
             "If" => if_(node, ins, scope),
+            "DynamicQuantizeLinear" => super::quant::dynamic_quantize_linear(ins),
+            "DequantizeLinear" => super::quant::dequantize_linear(node.attr_i("axis", 1), ins),
             other => Err(format!("operator {other} is not implemented yet")),
         },
         ("com.microsoft", "FusedMatMul") => matmul(ins, node.attr_i("transA", 0) != 0, node.attr_i("transB", 0) != 0, node.attr_f("alpha", 1.0)),
+        ("com.microsoft", "DynamicQuantizeMatMul") => super::quant::dynamic_quantize_matmul(ins),
+        ("com.microsoft", "MatMulIntegerToFloat") => super::quant::matmul_integer_to_float(ins),
         ("com.microsoft", "SkipLayerNormalization") => skip_layer_norm(node, ins),
         (d, op) => Err(format!("operator {d}::{op} is not implemented yet")),
     }

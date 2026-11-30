@@ -44,3 +44,11 @@ output *= 1/sum. Bit-exact on 1200 random rows and all NLLB encoder Softmax node
 ## MatMul / FusedMatMul (solved)
 MLAS SGEMM NEON: per output, fma chain over k within K-blocks of 256 (MLAS_SGEMM_STRIDEK),
 alpha applied to each block, blocks added to C. NLLB encoder (fp32 nodes): 635/635 bit-exact.
+
+## Quantized ops (src/onnx/quant.rs)
+DynamicQuantizeLinear / DequantizeLinear / DynamicQuantizeMatMul / MatMulIntegerToFloat:
+uint8 dynamic params (range incl. 0, scale=(max-min)/255, zp=rne(-min/scale)), q=rne(x/scale)+zp,
+exact int32 accumulation, y = acc * (a_scale*b_scale[j]) (+bias).
+**NLLB encoder end-to-end (E2E=1 onnx_check): all 672 intermediates and the output bit-identical
+to arm64 ORT 1.30.0 (cortex-a76).** MatMulIntegerToFloat / DynamicQuantizeLinear still to be
+verified on the decoder.

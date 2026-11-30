@@ -1,0 +1,138 @@
+//! Quantized operators (arm64 onnxruntime 1.30.0 semantics).
+
+use super::tensor::{broadcast_index, broadcast_shape, Data, Tensor};
+
+type R = Result<Vec<Tensor>, String>;
+
+/// Integer view (as i32) of a uint8/int8 tensor.
+fn ints(t: &Tensor) -> Result<Vec<i32>, String> {
+    match &t.data {
+        Data::U8(v) => Ok(v.iter().map(|&x| x as i32).collect()),
+        Data::I8(v) => Ok(v.iter().map(|&x| x as i32).collect()),
+        _ => Err(format!("expected 8-bit tensor, got {}", t.type_name())),
+    }
+}
+
+/// Dynamic uint8 quantization parameters as ORT's GetQuantizationParameter:
+/// range extended to include 0, scale = (max-min)/255, zp = round(-min/scale).
+pub fn dyn_params(x: &[f32]) -> (f32, u8) {
+    let (mut mn, mut mx) = (0.0f32, 0.0f32);
+    for &v in x {
+        mn = mn.min(v);
+        mx = mx.max(v);
+    }
+    let scale = (mx - mn) / 255.0;
+    let zp = if scale == 0.0 { 0.0 } else { (0.0 - mn / scale).clamp(0.0, 255.0).round_ties_even() };
+    (if scale == 0.0 { 1.0 } else { scale }, zp as u8)
+}
+
+/// MlasQuantizeLinear (NEON): round-to-nearest-even(x / scale) + zp, saturated.
+pub fn quantize_u8(x: &[f32], scale: f32, zp: u8) -> Vec<u8> {
+    x.iter().map(|&v| ((v / scale).round_ties_even() + zp as f32).clamp(0.0, 255.0) as u8).collect()
+}
+
+pub fn dynamic_quantize_linear(ins: &[Option<&Tensor>]) -> R {
+    let a = ins[0].ok_or("missing input")?;
+    let x = a.as_f32()?;
+    let (scale, zp) = dyn_params(x);
+    Ok(vec![
+        Tensor { shape: a.shape.clone(), data: Data::U8(quantize_u8(x, scale, zp)) },
+        Tensor::f32(vec![], vec![scale]),
+        Tensor { shape: vec![], data: Data::U8(vec![zp]) },
+    ])
+}
+
+pub fn dequantize_linear(axis: i64, ins: &[Option<&Tensor>]) -> R {
+    let a = ins[0].ok_or("missing input")?;
+    let x = match &a.data {
+        Data::I32(v) => v.clone(),
+        _ => ints(a)?,
+    };
+    let sc = ins[1].ok_or("missing scale")?.as_f32()?;
+    let zp = match ins.get(2).copied().flatten() {
+        Some(t) => match &t.data {
+            Data::I32(v) => v.clone(),
+            _ => ints(t)?,
+        },
+        None => vec![0; sc.len()],
+    };
+    let out: Vec<f32> = if sc.len() == 1 {
+        x.iter().map(|&v| (v - zp[0]) as f32 * sc[0]).collect()
+    } else {
+        let r = a.shape.len() as i64;
+        let ax = (if axis < 0 { axis + r } else { axis }) as usize;
+        let inner: usize = a.shape[ax + 1..].iter().product();
+        let d = a.shape[ax];
+        x.iter().enumerate().map(|(i, &v)| { let c = (i / inner) % d; (v - zp[c]) as f32 * sc[c] }).collect()
+    };
+    Ok(vec![Tensor::f32(a.shape.clone(), out)])
+}
+
+/// Integer matmul A(u8/i8, zp scalar) x B(u8/i8, per-column zp) -> f32 with
+/// output = acc * (a_scale * b_scale[j]) (+ bias[j]).
+fn qgemm(a: &Tensor, aq: &[i32], azp: i32, ascale: f32, b: &Tensor, bzp: &[i32], bscale: &[f32], bias: Option<&[f32]>) -> R {
+    let bq = ints(b)?;
+    let (ar, br) = (a.shape.len(), b.shape.len());
+    let (m, k) = (a.shape[ar - 2], a.shape[ar - 1]);
+    let (k2, n) = (b.shape[br - 2], b.shape[br - 1]);
+    if k != k2 {
+        return Err(format!("inner dims {k} != {k2}"));
+    }
+    let batch = broadcast_shape(&a.shape[..ar - 2], &b.shape[..br - 2])?;
+    let ia = broadcast_index(&a.shape[..ar - 2], &batch);
+    let ib = broadcast_index(&b.shape[..br - 2], &batch);
+    let mut out = vec![0.0f32; ia.len() * m * n];
+    let mul: Vec<f32> = (0..n).map(|j| ascale * bscale[if bscale.len() == 1 { 0 } else { j }]).collect();
+    for (bi, (&pa, &pb)) in ia.iter().zip(&ib).enumerate() {
+        let xa = &aq[pa * m * k..(pa + 1) * m * k];
+        let yb = &bq[pb * k * n..(pb + 1) * k * n];
+        for i in 0..m {
+            for j in 0..n {
+                let z = bzp[if bzp.len() == 1 { 0 } else { j }];
+                let mut acc = 0i32;
+                for t in 0..k {
+                    acc += (xa[i * k + t] - azp) * (yb[t * n + j] - z);
+                }
+                let mut y = acc as f32 * mul[j];
+                if let Some(bv) = bias {
+                    y += bv[j];
+                }
+                out[bi * m * n + i * n + j] = y;
+            }
+        }
+    }
+    let mut shape = batch;
+    shape.push(m);
+    shape.push(n);
+    Ok(vec![Tensor::f32(shape, out)])
+}
+
+fn opt_ints(t: Option<&Tensor>) -> Result<Vec<i32>, String> {
+    t.map(ints).unwrap_or(Ok(vec![0]))
+}
+
+/// com.microsoft.DynamicQuantizeMatMul: A f32, B, b_scale, b_zero_point?, bias?
+pub fn dynamic_quantize_matmul(ins: &[Option<&Tensor>]) -> R {
+    let a = ins[0].ok_or("missing A")?;
+    let x = a.as_f32()?;
+    let (s, zp) = dyn_params(x);
+    let aq: Vec<i32> = quantize_u8(x, s, zp).into_iter().map(|v| v as i32).collect();
+    let b = ins[1].ok_or("missing B")?;
+    let bs = ins[2].ok_or("missing b_scale")?.as_f32()?;
+    let bz = opt_ints(ins.get(3).copied().flatten())?;
+    let bias = ins.get(4).copied().flatten().map(|t| t.as_f32()).transpose()?;
+    qgemm(a, &aq, zp as i32, s, b, &bz, bs, bias)
+}
+
+/// com.microsoft.MatMulIntegerToFloat: A, B, a_scale, b_scale, a_zp?, b_zp?, bias?
+pub fn matmul_integer_to_float(ins: &[Option<&Tensor>]) -> R {
+    let a = ins[0].ok_or("missing A")?;
+    let aq = ints(a)?;
+    let b = ins[1].ok_or("missing B")?;
+    let asc = ins[2].ok_or("missing a_scale")?.as_f32()?[0];
+    let bs = ins[3].ok_or("missing b_scale")?.as_f32()?;
+    let az = opt_ints(ins.get(4).copied().flatten())?[0];
+    let bz = opt_ints(ins.get(5).copied().flatten())?;
+    let bias = ins.get(6).copied().flatten().map(|t| t.as_f32()).transpose()?;
+    qgemm(a, &aq, az, asc, b, &bz, bs, bias)
+}

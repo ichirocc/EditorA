@@ -38,6 +38,14 @@ fn main() {
     for (k, v) in dump {
         if let Some(n) = k.strip_prefix("@in:") { inputs.insert(n.to_string(), v); } else { refs.insert(k, v); }
     }
+    if std::env::var("E2E").is_ok() {
+        let all = sess.run_all(inputs.clone()).unwrap();
+        let (mut same, mut diff) = (0, 0);
+        for (k, r) in &refs { if let Some(t) = all.get(k) { if t == r { same += 1 } else { diff += 1 } } }
+        let outs_ok = sess.output_names().iter().all(|o| all.get(o) == refs.get(o));
+        println!("end-to-end: {same} identical intermediates, {diff} different; graph outputs identical: {outs_ok}");
+        return;
+    }
     // Run node by node with *reference* inputs to each node, so every op is
     // tested in isolation (errors do not propagate).
     let g = &sess.model.graph;
