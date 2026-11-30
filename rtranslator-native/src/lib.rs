@@ -15,3 +15,4 @@ pub mod dictionary;
 pub mod jni_api;
 pub mod marian;
 pub mod bergamot;
+pub mod onnx;
