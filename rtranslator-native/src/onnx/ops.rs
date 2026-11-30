@@ -34,8 +34,10 @@ pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Te
             "Cast" => cast(node, ins),
             "Relu" => unary_f32(ins, |x| if x > 0.0 { x } else { 0.0 }),
             "Floor" => unary_f32(ins, f32::floor),
-            "Log" => unary_f32(ins, f32::ln),
-            "Erf" => unary_f32(ins, erf_f32),
+            "Log" => eigen_log(ins),
+            "Erf" => unary_f32(ins, mlas_erf),
+            "STFT" => super::signal::stft(node.attr_i("onesided", 1) != 0, ins),
+            "ConvInteger" => super::quant::conv_integer(node, ins),
             "Clip" => clip(ins),
             "Shape" => shape(ins),
             "Reshape" => reshape(node, ins),
@@ -51,15 +53,16 @@ pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Te
             "ReduceMax" => reduce_max(node, ins),
             "Softmax" => softmax(node, ins),
             "LayerNormalization" => layer_norm(node, ins, None),
-            "MatMul" => matmul(ins, false, false, 1.0),
+            "MatMul" => matmul(ins, false, false, 1.0, b_const(node)),
             "If" => if_(node, ins, scope),
             "DynamicQuantizeLinear" => super::quant::dynamic_quantize_linear(ins),
             "DequantizeLinear" => super::quant::dequantize_linear(node.attr_i("axis", 1), ins),
             other => Err(format!("operator {other} is not implemented yet")),
         },
-        ("com.microsoft", "FusedMatMul") => matmul(ins, node.attr_i("transA", 0) != 0, node.attr_i("transB", 0) != 0, node.attr_f("alpha", 1.0)),
+        ("com.microsoft", "FusedMatMul") => matmul(ins, node.attr_i("transA", 0) != 0, node.attr_i("transB", 0) != 0, node.attr_f("alpha", 1.0), b_const(node)),
         ("com.microsoft", "DynamicQuantizeMatMul") => super::quant::dynamic_quantize_matmul(ins),
         ("com.microsoft", "MatMulIntegerToFloat") => super::quant::matmul_integer_to_float(ins),
+        ("com.microsoft", "Gelu") => unary_f32(ins, |x| (0.5 * x) * (mlas_erf(x * std::f32::consts::FRAC_1_SQRT_2) + 1.0)),
         ("com.microsoft", "SkipLayerNormalization") => skip_layer_norm(node, ins),
         (d, op) => Err(format!("operator {d}::{op} is not implemented yet")),
     }
@@ -655,7 +658,33 @@ fn skip_layer_norm(node: &Node, ins: &[Option<&Tensor>]) -> R {
 
 /// Batched float MatMul with numpy broadcasting (optionally transposed
 /// inner matrices and an output scale, as com.microsoft.FusedMatMul).
-fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32) -> R {
+fn b_const(node: &Node) -> bool {
+    node.const_inputs.get(1).copied().unwrap_or(false)
+}
+
+/// MLAS SGEMM K-block size: 256 when B is a constant (prepacked by ORT),
+/// otherwise derived from N and K as MlasSgemmOperation does.
+fn sgemm_stride_k(n: usize, k: usize, b_const: bool) -> usize {
+    if b_const {
+        return 256;
+    }
+    let (mut sn, mut sk) = (128usize, 128usize);
+    if n >= k {
+        while sk / 2 >= k {
+            sn *= 2;
+            sk /= 2;
+        }
+    } else {
+        while sn > 16 && sn / 2 >= n {
+            sk *= 2;
+            sn /= 2;
+        }
+    }
+    let _ = sn;
+    sk
+}
+
+fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32, b_const: bool) -> R {
     let (a, b) = (get(ins, 0)?, get(ins, 1)?);
     let (x, y) = (a.as_f32()?, b.as_f32()?);
     let (ar, br) = (a.shape.len(), b.shape.len());
@@ -671,6 +700,7 @@ fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32) -> R {
     let ia = broadcast_index(&a.shape[..ar - 2], &batch);
     let ib = broadcast_index(&b.shape[..br - 2], &batch);
     let mut out = vec![0.0f32; ia.len() * m * n];
+    let skb = sgemm_stride_k(n, k, b_const);
     for (bi, (&pa, &pb)) in ia.iter().zip(&ib).enumerate() {
         let xa = &x[pa * m * k..(pa + 1) * m * k];
         let yb = &y[pb * k * n..(pb + 1) * k * n];
@@ -683,14 +713,14 @@ fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32) -> R {
                 let mut k0 = 0;
                 while k0 < k {
                     let mut acc = 0.0f32;
-                    for t in k0..(k0 + 256).min(k) {
+                    for t in k0..(k0 + skb).min(k) {
                         let av = if ta { xa[t * m + i] } else { xa[i * k + t] };
                         let bv = if tb { yb[j * k + t] } else { yb[t * n + j] };
                         acc = av.mul_add(bv, acc);
                     }
                     let blk = if alpha == 1.0 { acc } else { acc * alpha };
                     c = if k0 == 0 { blk } else { c + blk };
-                    k0 += 256;
+                    k0 += skb;
                 }
                 o[i * n + j] = c;
             }
@@ -763,4 +793,83 @@ fn mlas_softmax_row(row: &mut [f32]) {
     while i < n { let e = mlas_exp_sum(row[i] + neg); row[i] = e; s += e; i += 1; }
     let inv = 1.0 / s;
     for v in row.iter_mut() { *v *= inv; }
+}
+
+/// MlasComputeErf (NEON), bit-exact with arm64 onnxruntime 1.30.0.
+pub fn mlas_erf(x: f32) -> f32 {
+    let h = f32::from_bits;
+    let a = x.abs().min(h(0x407b_3333));
+    let r = if a <= 0.921875 {
+        let sq = a * a;
+        let mut r = h(0xba1d_0d41);
+        for c in [0x3ba3_9fa4, 0xbcdb_45e9, 0x3de7_0d23, 0xbec0_9370, 0x3e03_75d3] {
+            r = r.mul_add(sq, h(c));
+        }
+        r.mul_add(a, a)
+    } else {
+        let mut r = h(0x3791_1480);
+        for c in [0xb9c8_e966, 0x3b7e_899b, 0xbcc6_b180, 0x3dda_ae58, 0x3f22_8550, 0x3e03_ce86] {
+            r = r.mul_add(a, h(c));
+        }
+        let mut r = -(r.mul_add(a, a));
+        r = r.max(h(0xc2b0_c0a5)).min(h(0x42b0_c0a6));
+        let bias = 12582912.0f32;
+        let c = r.mul_add(h(0x3fb8_aa3b), bias) - bias;
+        r = c.mul_add(h(0xbf31_7200), r);
+        r = c.mul_add(h(0xb5bf_be8e), r);
+        let mut p = h(0x3ab5_4c6d);
+        for k in [0x3c09_3965, 0x3d2a_ad10, 0x3e2a_aa17, 0x3eff_fffb, 0x3f80_0000, 0x3f80_0000] {
+            p = p.mul_add(r, h(k));
+        }
+        let sc = h((((c as i32) + 127) << 23) as u32);
+        1.0 - p * sc
+    };
+    r.copysign(x)
+}
+
+/// Eigen's vectorized plog (rational (3,3) approximation of log(1+x), as in
+/// onnxruntime's Log kernel) for one value.
+pub fn eigen_plog(v: f32) -> f32 {
+    if v.is_nan() || v < 0.0 {
+        return f32::NAN;
+    }
+    if v == 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    if v == f32::INFINITY {
+        return v;
+    }
+    // pfrexp: mantissa in [0.5, 1), exponent as float.
+    let (mut x, mut e) = {
+        let (vv, adj) = if v < f32::MIN_POSITIVE { (v * 8388608.0, -23i32) } else { (v, 0) };
+        let bits = vv.to_bits();
+        let ex = ((bits >> 23) & 0xff) as i32 - 126 + adj;
+        (f32::from_bits((bits & 0x807f_ffff) | 0x3f00_0000), ex as f32)
+    };
+    let mask = x < std::f32::consts::FRAC_1_SQRT_2;
+    let tmp = if mask { x } else { 0.0 };
+    x -= 1.0;
+    if mask {
+        e -= 1.0;
+    }
+    x += tmp;
+    let (p1, p2, p3) = (1.000_000_019_028_113_6_f32, 1.000_000_019_028_106_3_f32, 0.182_562_963_498_492_54_f32);
+    let (q1, q2, q3) = (1.499_999_999_999_992_7_f32, 0.599_232_495_908_235_2_f32, 0.049_616_247_954_120_038_f32);
+    let mut p = x.mul_add(p3, p2);
+    p = x.mul_add(p, p1);
+    p *= x;
+    let mut q = x.mul_add(q3, q2);
+    q = x.mul_add(q, q1);
+    q = x.mul_add(q, 1.0);
+    let r = p / q;
+    e.mul_add(std::f32::consts::LN_2, r)
+}
+
+/// Log over a buffer as Eigen evaluates it: packets of 4, scalar logf tail.
+fn eigen_log(ins: &[Option<&Tensor>]) -> R {
+    let a = get(ins, 0)?;
+    let x = a.as_f32()?;
+    let body = x.len() / 4 * 4;
+    let out: Vec<f32> = x.iter().enumerate().map(|(i, &v)| if i < body { eigen_plog(v) } else { v.ln() }).collect();
+    Ok(vec![Tensor::f32(a.shape.clone(), out)])
 }

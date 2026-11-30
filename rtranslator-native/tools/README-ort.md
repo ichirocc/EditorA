@@ -56,3 +56,14 @@ verified on the decoder.
 ## NLLB: all models end-to-end bit-exact (cortex-a76 reference)
 encoder 672, decoder 1087, cache_initializer 87, embed_and_lm_head 5 intermediates — all identical,
 graph outputs identical. Input specs in tools/specs/.
+
+## Whisper ops (solved)
+- Erf / Gelu: MlasComputeErf (constant table at file offset 0x13587f0); Gelu = (0.5*x)*(erf(x/sqrt2)+1).
+  4000/3000 random probes bit-exact.
+- STFT (src/onnx/signal.rs): ORT dft.cc — radix-2 FFT (twiddles via sinf/cosf at bit-reversed
+  slots, butterfly contractions `first`=fma(Vr,or,-(Vi*oi)) / fma(Vr,oi,Vi*or), `second` im
+  =fma(Vi,or,Vr*oi)), Bluestein chirp-z (M=1024 for n_fft=400) for non-power-of-2 lengths.
+- Log: Eigen rational plog for packets of 4, scalar logf tail.
+- MatMul K-block: 256 when B is a constant (prepacked); otherwise MlasSgemmOperation's rule
+  (StrideN=StrideK=128; N>=K: halve K while K/2>=K_dim; else double K while StrideN>16 && StrideN/2>=N).
+**Whisper_initializer (audio -> log-mel) end-to-end bit-exact (31/31).** NLLB still 100%.

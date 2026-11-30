@@ -5,6 +5,7 @@
 pub mod model;
 pub mod ops;
 pub mod quant;
+pub mod signal;
 pub mod tensor;
 
 use model::{Graph, Model};

@@ -136,3 +136,63 @@ pub fn matmul_integer_to_float(ins: &[Option<&Tensor>]) -> R {
     let bias = ins.get(6).copied().flatten().map(|t| t.as_f32()).transpose()?;
     qgemm(a, &aq, az, asc, b, &bz, bs, bias)
 }
+
+/// ConvInteger (N, C, spatial...) with explicit pads/strides/dilations, group 1.
+/// Exact int32 arithmetic.
+pub fn conv_integer(node: &super::model::Node, ins: &[Option<&Tensor>]) -> R {
+    let x = ins[0].ok_or("missing X")?;
+    let w = ins[1].ok_or("missing W")?;
+    let xq = ints(x)?;
+    let wq = ints(w)?;
+    let xz = opt_ints(ins.get(2).copied().flatten())?[0];
+    let wz = opt_ints(ins.get(3).copied().flatten())?;
+    if node.attr_i("group", 1) != 1 {
+        return Err("ConvInteger: group != 1 not supported".into());
+    }
+    if let Some(ap) = node.attr_s("auto_pad") {
+        if ap != b"NOTSET" { return Err("ConvInteger: auto_pad not supported".into()); }
+    }
+    let sd = x.shape.len() - 2;
+    let (n, c) = (x.shape[0], x.shape[1]);
+    let m = w.shape[0];
+    let ks = &w.shape[2..];
+    let ones = vec![1i64; sd];
+    let zeros = vec![0i64; 2 * sd];
+    let st = node.attr_ints("strides").unwrap_or(&ones).to_vec();
+    let dl = node.attr_ints("dilations").unwrap_or(&ones).to_vec();
+    let pd = node.attr_ints("pads").unwrap_or(&zeros).to_vec();
+    let ins_sp = &x.shape[2..];
+    let osp: Vec<usize> = (0..sd).map(|d| ((ins_sp[d] as i64 + pd[d] + pd[d + sd] - dl[d] * (ks[d] as i64 - 1) - 1) / st[d] + 1) as usize).collect();
+    let on: usize = osp.iter().product();
+    let kn: usize = ks.iter().product();
+    let isz: usize = ins_sp.iter().product();
+    let mut out = vec![0i32; n * m * on];
+    let unravel = |mut i: usize, dims: &[usize]| { let mut v = vec![0usize; dims.len()]; for d in (0..dims.len()).rev() { v[d] = i % dims[d]; i /= dims[d]; } v };
+    for b in 0..n {
+        for oc in 0..m {
+            let z = wz[if wz.len() == 1 { 0 } else { oc }];
+            for o in 0..on {
+                let oi = unravel(o, &osp);
+                let mut acc = 0i32;
+                for ic in 0..c {
+                    for k in 0..kn {
+                        let ki = unravel(k, ks);
+                        let mut off = 0usize;
+                        let mut inside = true;
+                        for d in 0..sd {
+                            let p = oi[d] as i64 * st[d] - pd[d] + ki[d] as i64 * dl[d];
+                            if p < 0 || p >= ins_sp[d] as i64 { inside = false; break; }
+                            off = off * ins_sp[d] + p as usize;
+                        }
+                        let xv = if inside { xq[(b * c + ic) * isz + off] } else { xz };
+                        acc += (xv - xz) * (wq[(oc * c + ic) * kn + k] - z);
+                    }
+                }
+                out[(b * m + oc) * on + o] = acc;
+            }
+        }
+    }
+    let mut shape = vec![n, m];
+    shape.extend(osp);
+    Ok(vec![Tensor { shape, data: Data::I32(out) }])
+}

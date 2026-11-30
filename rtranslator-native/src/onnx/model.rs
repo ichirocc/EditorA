@@ -25,6 +25,8 @@ pub struct Node {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub attrs: HashMap<String, Attr>,
+    /// Which inputs are graph initializers (constant), set after parsing.
+    pub const_inputs: Vec<bool>,
 }
 
 impl Node {
@@ -235,7 +237,7 @@ fn parse_attr(buf: &[u8]) -> Result<(String, Attr), String> {
 }
 
 fn parse_node(buf: &[u8]) -> Result<Node, String> {
-    let mut node = Node { name: String::new(), op_type: String::new(), domain: String::new(), inputs: vec![], outputs: vec![], attrs: HashMap::new() };
+    let mut node = Node { name: String::new(), op_type: String::new(), domain: String::new(), inputs: vec![], outputs: vec![], attrs: HashMap::new(), const_inputs: vec![] };
     for f in Reader::new(buf) {
         let (n, v) = f.map_err(|e| e.to_string())?;
         match n {
@@ -292,6 +294,9 @@ pub fn parse_graph(buf: &[u8]) -> Result<Graph, String> {
     // Initializers may also be listed as inputs; real inputs are the rest.
     let inits = &g.initializers;
     g.inputs.retain(|i| !inits.contains_key(i));
+    for n in &mut g.nodes {
+        n.const_inputs = n.inputs.iter().map(|i| inits.contains_key(i)).collect();
+    }
     Ok(g)
 }
 
