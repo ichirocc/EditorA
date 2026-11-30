@@ -118,3 +118,9 @@ breakpoints (library base 0x400000870000 under qemu-user), then dumping the pack
   acc = fma(float(sum q*w), sb*sa, acc) over blocks; correction SGEMM sum_b fma(sa*sum(q), -(zp*sb))
   added at the end (corr + acc).
 Probe cases (M = 1/3/5/8): bit-exact.
+
+## EXTENDED_OPT rewrites MADLAD / HY-MT graphs (ORT 1.31.1)
+Unlike NLLB/Whisper, the MADLAD and HY-MT graphs are changed by EXTENDED optimisation:
+MADLAD: Pow/ReduceMean/Sqrt/Div -> SimplifiedLayerNormalization, tanh-Gelu -> FastGelu,
+MatMul+Transpose -> FusedMatMul; HY-MT: Sigmoid*x -> QuickGelu, MatMul -> FusedMatMul,
+DequantizeLinear 1 -> 3. The interpreter must apply the same rewrites (TODO).
