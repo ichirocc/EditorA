@@ -39,11 +39,14 @@ fn main() {
         if let Some(n) = k.strip_prefix("@in:") { inputs.insert(n.to_string(), v); } else { refs.insert(k, v); }
     }
     if std::env::var("E2E").is_ok() {
+        let t0 = std::time::Instant::now();
         let all = sess.run_all(inputs.clone()).unwrap();
+        println!("run: {:.3}s", t0.elapsed().as_secs_f64());
         let (mut same, mut diff) = (0, 0);
         for (k, r) in &refs { if let Some(t) = all.get(k) { if t == r { same += 1 } else { diff += 1 } } }
         let outs_ok = sess.output_names().iter().all(|o| all.get(o) == refs.get(o));
         println!("end-to-end: {same} identical intermediates, {diff} different; graph outputs identical: {outs_ok}");
+        for (op, t) in rtranslator_native::onnx::profile_report().iter().take(8) { println!("  {op:<24} {t:8.3}s"); }
         return;
     }
     // Run node by node with *reference* inputs to each node, so every op is
@@ -57,7 +60,7 @@ fn main() {
     let mut inexact_by_op: std::collections::BTreeMap<String, usize> = Default::default();
     for node in &g.nodes {
         let ins: Vec<Option<&Tensor>> = node.inputs.iter().map(|n| if n.is_empty() { None } else { env.get(n) }).collect();
-        match rtranslator_native::onnx::ops::run_node(node, &ins, &env) {
+        match rtranslator_native::onnx::ops::run_node(node, &ins, &[&env]) {
             Err(e) => { *unsupported.entry(format!("{}::{} ({})", node.domain, node.op_type, e.split(':').next().unwrap_or(""))).or_insert(0) += 1; }
             Ok(outs) => for (name, t) in node.outputs.iter().zip(outs) {
                 let Some(r) = refs.get(name) else { continue };

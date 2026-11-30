@@ -83,23 +83,41 @@ fn qgemm(a: &Tensor, aq: &[i32], azp: i32, ascale: f32, b: &Tensor, bzp: &[i32],
     let ib = broadcast_index(&b.shape[..br - 2], &batch);
     let mut out = vec![0.0f32; ia.len() * m * n];
     let mul: Vec<f32> = (0..n).map(|j| ascale * bscale[if bscale.len() == 1 { 0 } else { j }]).collect();
+    let bz: Vec<i32> = (0..n).map(|j| bzp[if bzp.len() == 1 { 0 } else { j }]).collect();
     for (bi, (&pa, &pb)) in ia.iter().zip(&ib).enumerate() {
-        let xa = &aq[pa * m * k..(pa + 1) * m * k];
+        // a' = a - a_zp (exact, small), row sums for the B zero-point term.
+        let ap: Vec<i32> = aq[pa * m * k..(pa + 1) * m * k].iter().map(|&v| v - azp).collect();
         let yb = &bq[pb * k * n..(pb + 1) * k * n];
-        for i in 0..m {
-            for j in 0..n {
-                let z = bzp[if bzp.len() == 1 { 0 } else { j }];
-                let mut acc = 0i32;
-                for t in 0..k {
-                    acc += (xa[i * k + t] - azp) * (yb[t * n + j] - z);
+        let o = &mut out[bi * m * n..(bi + 1) * m * n];
+        super::par::for_column_chunks(o, m, n, |j0, j1, o| {
+            let w = j1 - j0;
+            let mut acc = vec![0i32; w];
+            for i in 0..m {
+                acc.iter_mut().for_each(|x| *x = 0);
+                let arow = &ap[i * k..(i + 1) * k];
+                let mut suma = 0i32;
+                for (t, &av) in arow.iter().enumerate() {
+                    suma += av;
+                    if av == 0 {
+                        continue;
+                    }
+                    let brow = &yb[t * n + j0..t * n + j1];
+                    for (x, &bv) in acc.iter_mut().zip(brow) {
+                        *x += av * bv;
+                    }
                 }
-                let mut y = acc as f32 * mul[j];
-                if let Some(bv) = bias {
-                    y += bv[j];
+                for jj in 0..w {
+                    let j = j0 + jj;
+                    // Same exact integer as sum((a-azp)*(b-bzp)).
+                    let v = acc[jj] - bz[j] * suma;
+                    let mut y = v as f32 * mul[j];
+                    if let Some(bv) = bias {
+                        y += bv[j];
+                    }
+                    o[i * w + jj] = y;
                 }
-                out[bi * m * n + i * n + j] = y;
             }
-        }
+        });
     }
     let mut shape = batch;
     shape.push(m);

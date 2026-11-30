@@ -130,3 +130,14 @@ and the onnxruntime-android / onnxruntime-extensions-android dependencies,
 loads `librtranslator_native.so` everywhere, and adds the Java package and the
 arm64 library. The patched app was not built here (no Android SDK); the
 classes that use the ORT API were compile-checked against the drop-in.
+
+### Interpreter performance
+Weights are no longer copied per run (initializers are looked up in place).
+Integer GEMMs (DynamicQuantizeMatMul / MatMulIntegerToFloat) use a
+column-contiguous loop with the zero-point term factored out (identical
+integers), float MatMul keeps each output's MLAS fma order and is vectorised
+across columns; both split columns across threads (RTRANSLATOR_THREADS).
+Host timings (x86, 4 cores, hardware FMA), before -> after: NLLB encoder
+9.8 s -> 0.21 s, NLLB decoder step 2.0 s -> 0.10 s, Whisper decoder step
+1.3 s -> 0.32 s. All models remain end-to-end bit-exact. Real-device timing
+is still to be measured.

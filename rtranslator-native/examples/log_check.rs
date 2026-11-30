@@ -7,7 +7,7 @@ fn main() {
         let n = v.len() / 2;
         let t = rtranslator_native::onnx::tensor::Tensor::f32(vec![n], v[..n].to_vec());
         let node = rtranslator_native::onnx::model::Node { name: "l".into(), op_type: "Log".into(), domain: "".into(), inputs: vec![], outputs: vec![], attrs: Default::default(), const_inputs: vec![] };
-        let o = rtranslator_native::onnx::ops::run_node(&node, &[Some(&t)], &Default::default()).unwrap();
+        let o = rtranslator_native::onnx::ops::run_node(&node, &[Some(&t)], &[]).unwrap();
         let o = o[0].as_f32().unwrap();
         let bad: Vec<usize> = (0..n).filter(|&i| o[i] != v[n + i]).collect();
         println!("{p}: {} / {n} differ {:?}", bad.len(), &bad[..bad.len().min(8)]);

@@ -23,7 +23,7 @@ fn norm_axis(a: i64, rank: usize) -> Result<usize, String> {
     Ok(v as usize)
 }
 
-pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Tensor>) -> R {
+pub fn run_node(node: &Node, ins: &[Option<&Tensor>], scope: &[&HashMap<String, Tensor>]) -> R {
     let dom = node.domain.as_str();
     match (dom, node.op_type.as_str()) {
         ("" | "ai.onnx", op) => match op {
@@ -705,28 +705,41 @@ fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32, b_const: bool
     let skb = if m == 1 && !b_const { k.max(1) } else { sgemm_stride_k(n, k, b_const) };
     for (bi, (&pa, &pb)) in ia.iter().zip(&ib).enumerate() {
         let xa = &x[pa * m * k..(pa + 1) * m * k];
-        let yb = &y[pb * k * n..(pb + 1) * k * n];
+        let yb_raw = &y[pb * k * n..(pb + 1) * k * n];
+        // B as [k][n] so the column loop is contiguous.
+        let yt: Vec<f32>;
+        let yb: &[f32] = if tb {
+            yt = (0..k * n).map(|idx| yb_raw[(idx % n) * k + idx / n]).collect();
+            &yt
+        } else {
+            yb_raw
+        };
         let o = &mut out[bi * m * n..(bi + 1) * m * n];
-        for i in 0..m {
-            for j in 0..n {
-                // MLAS SGEMM (NEON): fma chain within K blocks of 256,
-                // block results added to C; alpha applied per block.
-                let mut c = 0.0f32;
+        // MLAS SGEMM order per output: fma chain over k within K-blocks,
+        // alpha per block, blocks added to C. Vectorised across columns only.
+        super::par::for_column_chunks(o, m, n, |j0, j1, o| {
+            let w = j1 - j0;
+            let mut acc = vec![0.0f32; w];
+            for i in 0..m {
                 let mut k0 = 0;
                 while k0 < k {
-                    let mut acc = 0.0f32;
+                    acc.iter_mut().for_each(|v| *v = 0.0);
                     for t in k0..(k0 + skb).min(k) {
                         let av = if ta { xa[t * m + i] } else { xa[i * k + t] };
-                        let bv = if tb { yb[j * k + t] } else { yb[t * n + j] };
-                        acc = av.mul_add(bv, acc);
+                        let brow = &yb[t * n + j0..t * n + j1];
+                        for (c, &bv) in acc.iter_mut().zip(brow) {
+                            *c = av.mul_add(bv, *c);
+                        }
                     }
-                    let blk = if alpha == 1.0 { acc } else { acc * alpha };
-                    c = if k0 == 0 { blk } else { c + blk };
+                    let orow = &mut o[i * w..(i + 1) * w];
+                    for (c, &blk) in orow.iter_mut().zip(&acc) {
+                        let blk = if alpha == 1.0 { blk } else { blk * alpha };
+                        *c = if k0 == 0 { blk } else { *c + blk };
+                    }
                     k0 += skb;
                 }
-                o[i * n + j] = c;
             }
-        }
+        });
     }
     let mut shape = batch;
     shape.push(m);
@@ -734,7 +747,7 @@ fn matmul(ins: &[Option<&Tensor>], ta: bool, tb: bool, alpha: f32, b_const: bool
     Ok(vec![Tensor::f32(shape, out)])
 }
 
-fn if_(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Tensor>) -> R {
+fn if_(node: &Node, ins: &[Option<&Tensor>], scope: &[&HashMap<String, Tensor>]) -> R {
     let c = get(ins, 0)?;
     let cond = match &c.data {
         Data::Bool(v) => v[0],
@@ -745,8 +758,13 @@ fn if_(node: &Node, ins: &[Option<&Tensor>], scope: &HashMap<String, Tensor>) ->
         _ => return Err("If: missing branch".into()),
     };
     let mut env = HashMap::new();
-    super::run_graph(g, &mut env, Some(scope))?;
-    g.outputs.iter().map(|o| env.get(o).cloned().ok_or_else(|| format!("If branch output {o} missing"))).collect()
+    super::run_graph(g, &mut env, scope)?;
+    g.outputs
+        .iter()
+        .map(|o| {
+            env.get(o).or_else(|| g.initializers.get(o)).or_else(|| scope.iter().find_map(|m| m.get(o))).cloned().ok_or_else(|| format!("If branch output {o} missing"))
+        })
+        .collect()
 }
 
 /// MLAS exp polynomial as used by MlasComputeSumExpF32Kernel (arm64 NEON).

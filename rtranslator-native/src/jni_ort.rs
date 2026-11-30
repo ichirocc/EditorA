@@ -175,7 +175,7 @@ pub extern "system" fn Java_ai_onnxruntime_OrtSession_nativeRun<'l>(
                 let o = env.get_object_array_element(&out_names, i as jsize).map_err(|e| e.to_string())?;
                 env.get_string(&JString::from(o)).map_err(|e| e.to_string())?.into()
             };
-            let t = all.get(&name).ok_or_else(|| format!("output {name} not produced"))?;
+            let t = all.get(&name).or_else(|| s.model.graph.initializers.get(&name)).ok_or_else(|| format!("output {name} not produced"))?;
             let (code, bytes) = tensor_bytes(t);
             let ta = env.new_int_array(1).map_err(|e| e.to_string())?;
             env.set_int_array_region(&ta, 0, &[code]).map_err(|e| e.to_string())?;
