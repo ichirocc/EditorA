@@ -768,9 +768,71 @@ fn mlas_exp_sum(v: f32) -> f32 {
     p * normal
 }
 
-/// MlasComputeSoftmax (non-log) for one row: max, sum of exp in one 4-lane
-/// accumulator reduced (l0+l1)+(l2+l3), scalar tail, then * (1/sum).
+/// Which onnxruntime CPU kernel family to reproduce. The default is the
+/// SVE path used on the target phone (Pixel 10 Pro XL, Tensor G5: Armv9.2,
+/// SVE2 128-bit); `RTRANSLATOR_ORT_NEON=1` selects the NEON-only kernels.
+pub fn use_sve() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("RTRANSLATOR_ORT_NEON").map_or(true, |v| v != "1"))
+}
+
 fn mlas_softmax_row(row: &mut [f32]) {
+    if use_sve() { sve_softmax_row(row) } else { neon_softmax_row(row) }
+}
+
+/// FEXPA (SVE): 2^(i/64) fraction table indexed by bits [5:0], exponent from
+/// bits [13:6].
+fn fexpa(z: f32) -> f32 {
+    static T: std::sync::OnceLock<[u32; 64]> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut t = [0u32; 64];
+        for (i, e) in t.iter_mut().enumerate() {
+            *e = ((2f64.powf(i as f64 / 64.0) - 1.0) * 8388608.0).round() as u32;
+        }
+        t
+    });
+    let b = z.to_bits();
+    f32::from_bits((((b >> 6) & 0xff) << 23) | t[(b & 63) as usize])
+}
+
+/// MLAS SVE exp used by the SVE SumExp kernel.
+fn sve_exp(x: f32) -> f32 {
+    let x = x.max(-88.0);
+    let sh = f32::from_bits(0x4848_1fc0);
+    let z = x.mul_add(std::f32::consts::LOG2_E, sh);
+    let s = fexpa(z);
+    let n = z - sh;
+    let mut r = n.mul_add(-0.693_145_75, x);
+    r = n.mul_add(f32::from_bits(0xb5bf_be8e), r);
+    let p = (r * r).mul_add(0.5, r);
+    s.mul_add(p, s)
+}
+
+/// MLAS SVE softmax row (VL = 128 bit): two predicated 4-lane accumulators
+/// over 8-element steps, lane-wise sum, FADDV tree, then * (1/sum).
+fn sve_softmax_row(row: &mut [f32]) {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in row.iter() { mx = mx.max(v); }
+    let neg = -mx;
+    let n = row.len();
+    let (mut a0, mut a1) = ([0.0f32; 4], [0.0f32; 4]);
+    let mut i = 0;
+    while i < n {
+        for l in 0..4 {
+            if i + l < n { let e = sve_exp(row[i + l] + neg); row[i + l] = e; a0[l] += e; }
+            if i + 4 + l < n { let e = sve_exp(row[i + 4 + l] + neg); row[i + 4 + l] = e; a1[l] += e; }
+        }
+        i += 8;
+    }
+    let a: Vec<f32> = (0..4).map(|l| a0[l] + a1[l]).collect();
+    let s = (a[0] + a[1]) + (a[2] + a[3]);
+    let inv = 1.0 / s;
+    for v in row.iter_mut() { *v *= inv; }
+}
+
+/// MlasComputeSoftmax NEON (non-log) for one row: max, sum of exp in one 4-lane
+/// accumulator reduced (l0+l1)+(l2+l3), scalar tail, then * (1/sum).
+fn neon_softmax_row(row: &mut [f32]) {
     let mut mx = f32::NEG_INFINITY;
     for &v in row.iter() { mx = mx.max(v); }
     let neg = -mx;

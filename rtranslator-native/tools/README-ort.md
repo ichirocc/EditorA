@@ -70,3 +70,14 @@ graph outputs identical. Input specs in tools/specs/.
 
 - MatMul with M == 1 and dynamic B: MLAS GEMV path, a single fma chain over all of K.
 **Whisper decoder (950/950) and cache initializer (87/87) end-to-end bit-exact.**
+
+
+## Target device: Pixel 10 Pro XL (Tensor G5, Cortex-X4/A725/A520, Armv9.2, SVE2 128-bit, i8mm, bf16)
+References are now generated with `qemu-aarch64 -cpu cortex-a710` (Armv9, SVE2 128-bit, i8mm,
+bf16, no SME), the closest qemu model. Versus the NEON-only cortex-a76 reference, only
+Softmax changes: ORT's MLAS uses its SVE SumExp kernel (FEXPA 2^(i/64) table, degree-2
+polynomial, two 4-lane accumulators per 8 elements, lane-wise add, FADDV tree, * 1/sum;
+see tools/smx_sve.py). The Rust interpreter defaults to this SVE path
+(`RTRANSLATOR_ORT_NEON=1` restores the NEON kernels).
+All NLLB models and Whisper initializer/decoder/cache-initializer: end-to-end bit-exact
+against the a710 reference.
